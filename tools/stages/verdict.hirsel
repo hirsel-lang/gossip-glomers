@@ -7,9 +7,14 @@ pub type Verdict {
     /// Operations whose outcome the client never learned.
     unknown: u64,
     availability: String,
-    /// Messages between servers per operation, in hundredths.
+    /// Messages sent between nodes and to services, delivered or not, per
+    /// operation of any kind, in hundredths.
     messages: u64,
+    sent: u64,
+    delivered: u64,
     median_ms: Option[u64],
+    p95_ms: Option[u64],
+    p99_ms: Option[u64],
     max_ms: Option[u64]
 }
 
@@ -78,7 +83,11 @@ pub fn read(s: String) -> Verdict {
         unknown: count(s, ":info-count"),
         availability: option.unwrap_or(token(s, ":ok-fraction", 0), "unknown"),
         messages: hundredths(option.unwrap_or(token(s, ":msgs-per-op", servers), "0")),
+        sent: whole(option.unwrap_or(token(s, ":send-count", servers), "0")),
+        delivered: whole(option.unwrap_or(token(s, ":recv-count", servers), "0")),
         median_ms: stable(s, "0.5"),
+        p95_ms: stable(s, "0.95"),
+        p99_ms: stable(s, "0.99"),
         max_ms: stable(s, "1"),
     )
 }
@@ -96,7 +105,7 @@ pub fn shortfall(s: plan.Stage, v: Verdict, partitions: u64) -> Option[String] {
         return Some("the checker says \(v.valid)")
     }
     if std.string.contains(s.args, "--nemesis partition") && partitions == 0 {
-        return Some("no partition happened")
+        return Some("no partition separated two nodes")
     }
     if let Some(l) = s.limits {
         let (Some(median), Some(max)) = (v.median_ms, v.max_ms) else {
@@ -141,6 +150,22 @@ fn a_run_is_judged_by_the_right_numbers() -> Result[(), ()] {
         let mut changed = ""
         std.string.push_replaced(mut changed, SAMPLE, from, to)
         assert(option.is_some(shortfall(d, read(changed), 0)))
+    }
+    let e = stages[
+        option.unwrap(list.position(
+            stages,
+            fn(s) {
+                s.id == "3e"
+            },
+        ))
+    ]
+    let mut slower = ""
+    std.string.push_replaced(mut slower, SAMPLE, "29.092745", "19.99")
+    assert(option.is_none(shortfall(e, read(slower), 0)))
+    for (from, to) in [("19.99", "20.0"), ("0.5 176", "0.5 1000"), ("1 599", "1 2000")] {
+        let mut changed = ""
+        std.string.push_replaced(mut changed, slower, from, to)
+        assert(option.is_some(shortfall(e, read(changed), 0)))
     }
     let c = stages[
         option.unwrap(list.position(

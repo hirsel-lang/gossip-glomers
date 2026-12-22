@@ -17,6 +17,7 @@ pkg_v1.Package(
         ("maelstrom", Path(package: "local/maelstrom", major: 0, path: "../packages/maelstrom", authority: [])),
         ("maelstrom_sim", Path(package: "local/maelstrom_sim", major: 0, path: "../packages/maelstrom_sim", authority: [])),
         ("glomers", Path(package: "local/glomers", major: 0, path: "../packages/glomers", authority: [])),
+        ("checks", Path(package: "local/checks", major: 0, path: "../packages/checks", authority: [])),
     ],
     tests: Some(Tests(sources: [], root_limit: Some(268435456), grants: [], runs: [])),
 )

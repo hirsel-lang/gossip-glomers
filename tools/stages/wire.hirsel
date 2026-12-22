@@ -1,0 +1,389 @@
+// What Maelstrom's network log shows that its checkers do not look at: which
+// request each reply names, what a partition dropped, and committed offsets.
+
+/// `Sent` holds a message's ID, sender, receiver and, when a client is on one
+/// end, its body. `Cut` lists the pairs `(receiver, sender)` that are apart.
+pub type Event: send =
+    Sent(u64, String, String, edn.Edn)
+    | Arrived(u64)
+    | Cut(List[(String, String)])
+    | Healed
+
+/// The pairs a partition separates. Many of Maelstrom's partitions separate
+/// nobody when there are only two or three nodes.
+pub fn apart(value: edn.Edn) -> Option[List[(String, String)]] {
+    let Seq(parts) = value else {
+        return None
+    }
+    if list.len(parts) != 2 || edn.name(parts[0]) != ":isolated" {
+        return None
+    }
+    let mut out: List[(String, String)] = list.new()
+    if let Table(rows) = parts[1] {
+        for (to, from) in rows {
+            if let Seq(all) = from {
+                for x in all {
+                    list.push(mut out, (edn.name(to), edn.name(x)))
+                }
+            }
+        }
+    }
+    Some(take out)
+}
+
+fn client(name: String) -> bool {
+    std.string.starts_with(name, "c")
+}
+
+fn node(name: String) -> bool {
+    std.string.starts_with(name, "n")
+}
+
+fn after(s: String, pat: String) -> Option[u64] {
+    Some(std.string.find(s, 0, pat)? + string.byte_len(pat))
+}
+
+fn quoted(s: String, pat: String) -> Option[String] {
+    let from = after(s, pat)?
+    let to = std.string.find(s, from, "\"")?
+    Some(string.from(string.slice(s, from, to)))
+}
+
+fn message(line: String) -> Option[Event] {
+    let id_at = after(line, "Message{:id ")?
+    let id_end = std.string.find(line, id_at, ",")?
+    let parsed: Result[u64, ParseError] = int.parse(string.slice(line, id_at, id_end))
+    let id = result.ok(parsed)?
+    if std.string.contains(line, "maelstrom.net: :recv ") {
+        return Some(Arrived(id))
+    }
+    let from = quoted(line, ":src \"")?
+    let to = quoted(line, ":dest \"")?
+    let body = if client(from) || client(to) {
+        let mut at = after(line, ":body ")?
+        edn.read(string.as_bytes(line), mut at)?
+    } else {
+        Nil
+    }
+    Some(Sent(id, take from, take to, take body))
+}
+
+/// Reads the lines Maelstrom writes with `--log-net-send --log-net-recv`.
+pub fn read(log: String) -> List[Event] {
+    let mut out: List[Event] = list.new()
+    let mut at = 0u64
+    while let Some((line, next)) = std.string.next_line(log, at) {
+        at = next
+        if std.string.contains(line, " maelstrom.net: :") {
+            if let Some(take e) = message(line) {
+                list.push(mut out, take e)
+            }
+        } else if std.string.contains(line, ":nemesis\t:info\t:stop-partition\t:network-healed") {
+            list.push(mut out, Healed)
+        } else if let Some(from) = after(line, ":nemesis\t:info\t:start-partition\t") {
+            let mut start = from
+            if let Some(value) = edn.read(string.as_bytes(line), mut start) {
+                if let Some(take pairs) = apart(value) {
+                    list.push(mut out, Cut(take pairs))
+                }
+            }
+        }
+    }
+    out
+}
+
+pub type Losses: plain {
+    /// Messages sent from one node to another in the whole run.
+    between_nodes: u64,
+    /// Messages sent across a cut that later healed, and never delivered.
+    /// Nothing else in these runs loses a message.
+    lost: u64
+}
+
+pub fn losses(events: List[Event]) -> Losses {
+    let mut between_nodes = 0u64
+    let mut lost = 0u64
+    let mut cut: Map[(String, String), ()] = map.new()
+    let mut crossing: Map[u64, ()] = map.new()
+    let mut arrived: Map[u64, ()] = map.new()
+    for e in events {
+        if let Arrived(id) = e {
+            map.insert(mut arrived, id, ())
+        }
+    }
+    for e in events {
+        match e {
+            Sent(id, from, to, _) => {
+                if node(from) && node(to) {
+                    between_nodes += 1
+                    if option.is_some(map.get(cut, (clone(to), clone(from))))
+                        && option.is_none(map.get(arrived, id)) {
+                        map.insert(mut crossing, id, ())
+                    }
+                }
+            },
+            Arrived(_) => (),
+            Cut(pairs) => {
+                cut = map.new()
+                for pair in pairs {
+                    map.insert(mut cut, clone(pair), ())
+                }
+            },
+            Healed => {
+                cut = map.new()
+                lost += map.len(crossing)
+                crossing = map.new()
+            },
+        }
+    }
+    Losses(between_nodes, lost)
+}
+
+type Request {
+    to: String,
+    body: edn.Edn,
+    answered: bool
+}
+
+fn message_id(body: edn.Edn, key: String) -> Option[i64] {
+    edn.integer(edn.field(body, key)?)
+}
+
+fn kind(body: edn.Edn) -> String {
+    match edn.field(body, ":type") {
+        Some(k) => edn.name(k),
+        None => "",
+    }
+}
+
+pub type Answers {
+    problems: List[String],
+    /// Requests that got no reply at all. Their outcome is unknown.
+    unanswered: u64
+}
+
+/// Every reply to a client names one of its open requests to that node, and an
+/// echo returns what was sent. Maelstrom's client skips replies it does not expect.
+pub fn answers(events: List[Event]) -> Answers {
+    let mut problems: List[String] = list.new()
+    let mut open: Map[(String, i64), Request] = map.new()
+    for e in events {
+        let Sent(_, from, to, body) = e else {
+            continue
+        }
+        if client(from) {
+            if let Some(id) = message_id(body, ":msg_id") {
+                map.insert(
+                    mut open,
+                    (clone(from), id),
+                    Request(to: clone(to), body: clone(body), answered: false),
+                )
+            }
+        } else if client(to) {
+            let Some(id) = message_id(body, ":in_reply_to") else {
+                list.push(mut problems, "\(from) sent \(to) a message that answers nothing")
+                continue
+            }
+            let Some(take asked) = map.remove(mut open, (clone(to), id)) else {
+                list.push(mut problems, "\(from) answered request \(id) of \(to), which never came")
+                continue
+            }
+            if asked.to != from {
+                list.push(mut problems, "\(from) answered request \(id) of \(to) to \(asked.to)")
+            } else if asked.answered {
+                list.push(mut problems, "\(from) answered request \(id) of \(to) twice")
+            } else if let Some(sent) = edn.field(asked.body, ":echo") {
+                if kind(body) == "echo_ok" && edn.field(body, ":echo") != Some(sent) {
+                    list.push(mut problems, "\(from) changed the echo of request \(id) of \(to)")
+                }
+            }
+            map.insert(
+                mut open,
+                (clone(to), id),
+                Request(to: clone(asked.to), body: clone(asked.body), answered: true),
+            )
+        }
+    }
+    let mut unanswered = 0u64
+    for (_, r) in open {
+        if !r.answered {
+            unanswered += 1
+        }
+    }
+    Answers(problems: take problems, unanswered)
+}
+
+fn offsets(body: edn.Edn) -> List[(String, u64)] {
+    let mut out: List[(String, u64)] = list.new()
+    if let Some(Table(rows)) = edn.field(body, ":offsets") {
+        for (key, value) in rows {
+            if let Int(n) = value {
+                list.push(mut out, (edn.name(key), int.narrow(n)))
+            }
+        }
+    }
+    out
+}
+
+pub type Commits {
+    problems: List[String],
+    commits: u64,
+    listings: u64
+}
+
+/// Checks the committed offsets clients saw. Log positions serve as times: a
+/// message is logged before it is queued, and before it is handed over.
+pub fn commits(events: List[Event]) -> Commits {
+    let mut made: List[checks.offsets.Commit] = list.new()
+    let mut listed: List[checks.offsets.Listing] = list.new()
+    let mut committing: Map[(String, i64), u64] = map.new()
+    let mut listing: Map[(String, i64), (u64, List[String])] = map.new()
+    let mut acks: Map[u64, u64] = map.new()
+    for now in 0 .. list.len(events) {
+        match events[now] {
+            Sent(id, from, to, body) => {
+                let kind = kind(body)
+                if kind == "commit_offsets" && client(from) {
+                    if let Some(request) = message_id(body, ":msg_id") {
+                        map.insert(mut committing, (clone(from), request), list.len(made))
+                        list.push(
+                            mut made,
+                            checks.offsets.Commit(
+                                asked_at: now,
+                                acked_at: None,
+                                offsets: offsets(body),
+                            ),
+                        )
+                    }
+                } else if kind == "commit_offsets_ok" && client(to) {
+                    if let Some(request) = message_id(body, ":in_reply_to") {
+                        if let Some(i) = map.get(committing, (clone(to), request)) {
+                            map.insert(mut acks, id, i)
+                        }
+                    }
+                } else if kind == "list_committed_offsets" && client(from) {
+                    if let (
+                        Some(request),
+                        Some(Seq(keys)),
+                    ) = (message_id(body, ":msg_id"), edn.field(body, ":keys")) {
+                        let mut names: List[String] = list.new()
+                        for k in keys {
+                            list.push(mut names, edn.name(k))
+                        }
+                        map.insert(mut listing, (clone(from), request), (now, take names))
+                    }
+                } else if kind == "list_committed_offsets_ok" && client(to) {
+                    if let Some(request) = message_id(body, ":in_reply_to") {
+                        if let Some((asked_at, keys)) = map.get(listing, (clone(to), request)) {
+                            list.push(
+                                mut listed,
+                                checks.offsets.Listing(
+                                    asked_at,
+                                    answered_at: now,
+                                    keys: clone(keys),
+                                    found: offsets(body),
+                                ),
+                            )
+                        }
+                    }
+                }
+            },
+            Arrived(id) => {
+                if let Some(i) = option.copied(map.get(acks, id)) {
+                    made[i].acked_at = Some(now)
+                }
+            },
+            _ => (),
+        }
+    }
+    Commits(
+        problems: checks.offsets.committed(made, listed),
+        commits: list.len(made),
+        listings: list.len(listed),
+    )
+}
+
+fn sent(id: u64, from: String, to: String, body: String) -> String {
+    "2026-12-22 INFO [x] maelstrom.net: :send #maelstrom.net.message.Message{:id \(id), :src \"\(from)\", :dest \"\(to)\", :body \(body)}\n"
+}
+
+fn arrived(id: u64) -> String {
+    "2026-12-22 INFO [x] maelstrom.net: :recv #maelstrom.net.message.Message{:id \(id), :src \"?\", :dest \"?\", :body {}}\n"
+}
+
+fn nemesis(what: String) -> String {
+    "2026-12-22 INFO [x] jepsen.util: :nemesis\t:info\t:\(what)\n"
+}
+
+const APART: String = "start-partition\t[:isolated {\"n0\" #{\"n1\"}, \"n1\" #{\"n0\"}}]"
+
+const TOGETHER: String = "start-partition\t[:isolated {\"n0\" #{}, \"n1\" #{}}]"
+
+const HEAL: String = "stop-partition\t:network-healed"
+
+/// A partition is only shown to have done something by a message that was sent
+/// across it and never came.
+@test
+fn a_cut_counts_only_when_it_drops_a_message() -> Result[(), ()] {
+    let gossip = sent(1, "n0", "n1", "{:type \"gossip\"}")
+    let service = sent(1, "n0", "seq-kv", "{:type \"read\"}")
+    dropped([
+        ("\(nemesis(APART))\(gossip)\(nemesis(HEAL))", 1),
+        ("\(nemesis(APART))\(gossip)\(nemesis(HEAL))\(arrived(1))", 0),
+        ("\(nemesis(TOGETHER))\(gossip)\(nemesis(HEAL))", 0),
+        ("\(nemesis(APART))\(nemesis(HEAL))\(gossip)\(nemesis(HEAL))", 0),
+        ("\(nemesis(APART))\(service)\(nemesis(HEAL))", 0),
+        ("\(nemesis(APART))\(gossip)", 0),
+    ])
+    Ok(())
+}
+
+fn dropped(cases: List[(String, u64)]) {
+    for (log, lost) in cases {
+        let found = losses(read(log)).lost
+        if found != lost {
+            fail("\(found) lost, not \(lost), in\n\(log)")
+        }
+    }
+}
+
+fn reply(from: String, id: u64, echo: String) -> String {
+    sent(2, from, "c4", "{:type \"echo_ok\", :echo \"\(echo)\", :in_reply_to \(id)}")
+}
+
+@test
+fn a_reply_must_name_an_open_request_and_silence_is_not_success() -> Result[(), ()] {
+    let ask = sent(1, "c4", "n1", "{:type \"echo\", :echo \"hi\", :msg_id 7}")
+    let good = reply("n1", 7, "hi")
+    let fine = answers(read("\(ask)\(good)"))
+    assert(list.is_empty(fine.problems) && fine.unanswered == 0)
+    let silent = answers(read(ask))
+    assert(list.is_empty(silent.problems) && silent.unanswered == 1)
+    for bad in [
+        reply("n1", 8, "hi"),
+        reply("n0", 7, "hi"),
+        reply("n1", 7, "ho"), "\(good)\(good)",
+    ] {
+        if list.len(answers(read("\(ask)\(bad)")).problems) != 1 {
+            fail(bad)
+        }
+    }
+    Ok(())
+}
+
+/// A client that starts again at another node must not be sent back.
+@test
+fn a_commit_that_another_node_forgets_is_found_in_the_log() -> Result[(), ()] {
+    let commit = "\(sent(1, "c4", "n0", "{:type \"commit_offsets\", :offsets {\"k\" 6}, :msg_id 1}"))\(sent(2, "n0", "c4", "{:type \"commit_offsets_ok\", :in_reply_to 1}"))"
+    let ask = sent(3, "c5", "n1", "{:type \"list_committed_offsets\", :keys [\"k\"], :msg_id 1}")
+    let forgot = sent(
+        4,
+        "n1",
+        "c5",
+        "{:type \"list_committed_offsets_ok\", :offsets {}, :in_reply_to 1}",
+    )
+    assert(list.len(commits(read("\(commit)\(arrived(2))\(ask)\(forgot)")).problems) == 1)
+    // Asked before the acknowledgement arrived, so either answer is allowed.
+    assert(list.is_empty(commits(read("\(commit)\(ask)\(arrived(2))\(forgot)")).problems))
+    Ok(())
+}

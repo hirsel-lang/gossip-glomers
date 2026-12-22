@@ -17,9 +17,8 @@ fn start(seed: u64, nodes: u64, strategy: glomers.broadcast.Config) -> Cluster {
     )
 }
 
-/// Reads every node and returns the acknowledged values some node lacks, as
-/// `(node, value)`. A value nobody sent fails at once.
-fn missing(mut c: Cluster) -> List[(u64, i64)] {
+/// Reads every node, and checks these reads and all earlier ones.
+fn judge(mut c: Cluster) -> List[String] {
     let nodes = maelstrom_sim.cluster.node_count(c)
     let first = list.len(maelstrom_sim.cluster.operations(c))
     for i in 0 .. nodes {
@@ -32,29 +31,29 @@ fn missing(mut c: Cluster) -> List[(u64, i64)] {
     let now = maelstrom_sim.cluster.now_ms(c)
     maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(now))
     let ops = maelstrom_sim.cluster.operations(c)
-    let mut sent: List[i64] = list.new()
+    let mut attempted: List[i64] = list.new()
     let mut confirmed: List[i64] = list.new()
-    for op in ops {
-        if let Some(value) = client.integer(op.body, "message") {
-            list.push(mut sent, value)
-            if client.kind(op) == Some("broadcast_ok") {
+    let mut seen: List[checks.broadcast.Read] = list.new()
+    let mut last: List[checks.broadcast.Read] = list.new()
+    for i in 0 .. list.len(ops) {
+        if let Some(value) = client.integer(ops[i].body, "message") {
+            list.push(mut attempted, value)
+            if client.kind(ops[i]) == Some("broadcast_ok") {
                 list.push(mut confirmed, value)
             }
         }
-    }
-    let mut out: List[(u64, i64)] = list.new()
-    for i in 0 .. nodes {
-        let values = option.unwrap(client.integers(ops[first + i], "messages"))
-        for value in values {
-            assert(list.contains(sent, value))
-        }
-        for value in confirmed {
-            if !list.contains(values, value) {
-                list.push(mut out, (i, value))
+        if let Some(take values) = client.integers(ops[i], "messages") {
+            if i >= first {
+                list.push(mut last, checks.broadcast.Read(node: ops[i].node, values: clone(values)))
             }
+            list.push(mut seen, checks.broadcast.Read(node: ops[i].node, values: take values))
         }
     }
-    out
+    let mut problems = checks.broadcast.reads(attempted, seen)
+    for take p in checks.broadcast.finals(confirmed, nodes, last) {
+        list.push(mut problems, take p)
+    }
+    problems
 }
 
 /// One value is sent while the line `n0 - n1 | n2 - n3 - n4` is cut. After it
@@ -85,11 +84,11 @@ fn a_partition_loses_a_value_until_repair_is_on() -> Result[(), ()] {
 
     let mut once = start(1, 5, glomers.broadcast.ONCE)
     play(mut once, inputs)
-    assert(missing(mut once) == [(2, 7), (3, 7), (4, 7)])
+    assert(judge(mut once) == ["n2 lacks 7", "n3 lacks 7", "n4 lacks 7"])
 
     let mut repaired = start(1, 5, glomers.broadcast.REPAIRED)
     play(mut repaired, inputs)
-    assert(list.is_empty(missing(mut repaired)))
+    assert(list.is_empty(judge(mut repaired)))
     assert(maelstrom_sim.cluster.state(repaired, 1).retries > 0)
     Ok(())
 }
@@ -120,11 +119,8 @@ pub fn campaign(seed: u64, nodes: u64, strategy: glomers.broadcast.Config) -> cl
         maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(until))
     }
     maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(client.STORM_MS + 60000))
-    let mut problems: List[String] = list.new()
-    for (node, value) in missing(mut c) {
-        list.push(mut problems, "node \(node) lacks \(value)")
-    }
-    client.Report(problems: take problems, history: clone(maelstrom_sim.cluster.history(c)))
+    let problems = judge(mut c)
+    client.Report(problems, history: clone(maelstrom_sim.cluster.history(c)))
 }
 
 @test

@@ -7,7 +7,9 @@ const AT_ONCE: u64 = 3
 const NODES: String =
     "echo broadcast_once broadcast broadcast_fast broadcast_batched unique_ids counter log_local log_slots log_owners txn_each txn_final"
 
-const REPORT_MAX: u64 = 67108864
+const REPORT_MAX: u64 = 268435456
+
+const SHOWN: u64 = 5
 
 fn say(out: Stdout, line: String) waits {
     let _ = stdout.write(out, "\(line)\n")
@@ -136,8 +138,14 @@ type Run {
 }
 
 fn start(cli: Exec, jar: String, take s: plan.Stage) -> Run waits {
+    // Runs with limits are timed, so they do not log the network.
+    let trace = if option.is_none(s.limits) {
+        " --log-net-send --log-net-recv"
+    } else {
+        ""
+    }
     let mut args = words(
-        "-Djava.awt.headless=true -jar \(jar) test -w \(s.workload) --bin ../../.bin/\(s.node) \(s.args)",
+        "-Djava.awt.headless=true -jar \(jar) test -w \(s.workload) --bin ../../.bin/\(s.node) \(s.args)\(trace)",
     )
     let l = launch("java", take args, s.id, Discard)
     let child = match exec.spawn(cli, l) {
@@ -160,16 +168,6 @@ fn newest(d: Dir, at: String) -> Option[String] waits {
     best
 }
 
-fn count(s: String, pat: String) -> u64 {
-    let mut n = 0u64
-    let mut at = 0u64
-    while let Some(i) = std.string.find(s, at, pat) {
-        n += 1
-        at = i + string.byte_len(pat)
-    }
-    n
-}
-
 fn millis(v: Option[u64]) -> String {
     match v {
         Some(ms) => "\(ms) ms",
@@ -190,11 +188,12 @@ fn judge(d: Dir, out: Stdout, s: plan.Stage) -> bool waits {
         say(out, "MISSING  \(s.id): \(base)/\(run) has no results")
         return false
     }
-    let v = verdict.read(string.lossy_utf8(raw))
-    let mut history: Bytes = list.new()
-    let _ = std.file.read_bounded(d, mut history, "\(base)/\(run)/history.txt", REPORT_MAX)
-    let partitions = count(string.lossy_utf8(history), ":start-partition\t[:isolated")
-    let problem = verdict.shortfall(s, v, partitions)
+    let results = string.lossy_utf8(raw)
+    let v = verdict.read(results)
+    let mut events: Bytes = list.new()
+    let _ = std.file.read_bounded(d, mut events, "\(base)/\(run)/history.edn", REPORT_MAX)
+    let h = history.read(string.lossy_utf8(events), plan.nodes(s))
+    let problem = verdict.shortfall(s, v, h.cuts)
     let word = match problem {
         None => if s.broken {
             "REJECTED"
@@ -206,12 +205,44 @@ fn judge(d: Dir, out: Stdout, s: plan.Stage) -> bool waits {
     let mut messages = "\(v.messages / 100)."
     std.string.push_uint(mut messages, v.messages % 100, 10, 2, '0')
     say(
-        out, "\(word) \(s.id): valid \(v.valid), ok \(v.ok), failed \(v.failed), unknown \(v.unknown), availability \(v.availability), server msgs/op \(messages), stable latency median \(millis(v.median_ms)) max \(millis(v.max_ms)), partitions \(partitions)",
+        out, "\(word) \(s.id): valid \(v.valid), ok \(v.ok), failed \(v.failed), unknown \(v.unknown), availability \(v.availability), server msgs/op \(messages) (\(v.sent) sent, \(v.delivered) delivered), stable latency median \(millis(v.median_ms)) p95 \(millis(v.p95_ms)) p99 \(millis(v.p99_ms)) max \(millis(v.max_ms)), partitions \(h.cuts) and \(h.empty_cuts) empty",
     )
     if let Some(why) = problem {
         say(out, "         \(why); see \(base)/\(run)")
     }
-    option.is_none(problem)
+    let mut log: Option[List[wire.Event]] = None
+    if option.is_none(s.limits) {
+        let mut lines: Bytes = list.new()
+        let _ = std.file.read_bounded(d, mut lines, "\(base)/\(run)/jepsen.log", REPORT_MAX)
+        log = Some(wire.read(string.lossy_utf8(lines)))
+    }
+    let extra = audit.check(s, h, results, log)
+    say(out, "         beyond Maelstrom: \(summary(extra))")
+    option.is_none(problem) && (s.broken || list.is_empty(extra.problems))
+}
+
+fn summary(f: audit.Findings) -> String {
+    let mut line = if !list.is_empty(f.problems) {
+        "FAILED"
+    } else if !list.is_empty(f.unsure) {
+        "inconclusive"
+    } else {
+        "holds"
+    }
+    let more = int.saturating_sub(list.len(f.problems), SHOWN)
+    for i in 0 .. list.len(f.problems) - more {
+        string.push(mut line, "; \(f.problems[i])")
+    }
+    if more > 0 {
+        string.push(mut line, "; and \(more) more")
+    }
+    for p in f.unsure {
+        string.push(mut line, "; \(p)")
+    }
+    for p in f.notes {
+        string.push(mut line, "; \(p)")
+    }
+    line
 }
 
 /// Whether `s` may run beside the stages in `wave`. A stage with limits runs

@@ -104,59 +104,46 @@ fn judge(ops: List[maelstrom_sim.cluster.Operation], last: u64) -> List[String] 
             }
         }
     }
-    commits(ops, mut problems)
+    for take p in commits(ops) {
+        list.push(mut problems, take p)
+    }
     problems
 }
 
-/// A committed offset lies between the largest one acknowledged before the
-/// question and the largest one requested before the answer.
-fn commits(ops: List[maelstrom_sim.cluster.Operation], mut problems: List[String]) {
-    for q in ops {
-        let Some((answered_ms, CommittedOk(found))) = reply(q) else {
-            continue
+fn commits(ops: List[maelstrom_sim.cluster.Operation]) -> List[String] {
+    let mut made: List[checks.offsets.Commit] = list.new()
+    let mut listed: List[checks.offsets.Listing] = list.new()
+    for op in ops {
+        let got = reply(op)
+        if string.contains(op.body, "commit_offsets\"") {
+            let mut offsets: List[(String, u64)] = list.new()
+            for take key in keys() {
+                if let Some(offset) = client.offset_of(op.body, key) {
+                    list.push(mut offsets, (take key, offset))
+                }
+            }
+            let acked_at = match got {
+                Some((at, CommitOk)) => Some(at),
+                _ => None,
+            }
+            list.push(
+                mut made,
+                checks.offsets.Commit(asked_at: op.asked_ms, acked_at, offsets: take offsets),
+            )
         }
-        for key in keys() {
-            let mut low: Option[u64] = None
-            let mut high: Option[u64] = None
-            for op in ops {
-                if !string.contains(op.body, "commit_offsets\"") {
-                    continue
-                }
-                let Some(asked) = client.offset_of(op.body, key) else {
-                    continue
-                }
-                if op.asked_ms <= answered_ms {
-                    high = Some(order.max(asked, option.unwrap_or(high, 0)))
-                }
-                if let Some((at, CommitOk)) = reply(op) {
-                    if at < q.asked_ms {
-                        low = Some(order.max(asked, option.unwrap_or(low, 0)))
-                    }
-                }
-            }
-            let mut got: Option[u64] = None
-            for (k, offset) in found {
-                if k == key {
-                    got = Some(offset)
-                }
-            }
-            let fits = match got {
-                Some(x) => {
-                    option.is_some(high)
-                        && x >= option.unwrap_or(low, 0)
-                        && x <= option.unwrap_or(high, 0)
-                },
-                None => option.is_none(low),
-            }
-            if !fits {
-                let shown = match got {
-                    Some(x) => "\(x)",
-                    None => "none",
-                }
-                list.push(mut problems, "\(key): committed offset \(shown) is out of range")
-            }
+        if let Some((answered_at, CommittedOk(found))) = got {
+            list.push(
+                mut listed,
+                checks.offsets.Listing(
+                    asked_at: op.asked_ms,
+                    answered_at,
+                    keys: keys(),
+                    found: clone(found),
+                ),
+            )
         }
     }
+    checks.offsets.committed(made, listed)
 }
 
 fn play[S, N](
@@ -244,12 +231,15 @@ pub fn campaign(seed: u64, strategy: Strategy) -> client.Report {
 @test
 fn two_nodes_give_one_offset_to_two_messages_unless_they_share_the_log() -> Result[(), ()] {
     let alone = campaign(1, Local)
-    assert(option.is_some(list.position(
-        alone.problems,
-        fn(p) {
-            string.contains(p, " holds ")
-        },
-    )))
+    // One offset for two messages, and an acknowledged commit the other node lacks.
+    for sign in [" holds ", "committed offset"] {
+        assert(option.is_some(list.position(
+            alone.problems,
+            fn(p) {
+                string.contains(p, sign)
+            },
+        )))
+    }
     client.accept("slots", 1, campaign(1, Slots))
     client.accept("owners", 1, campaign(1, Owners))
     Ok(())

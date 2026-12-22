@@ -1,0 +1,258 @@
+// Checks beyond the stage, on the same run. Maelstrom's verdict decides
+// whether a stage passes. These look where its checkers do not.
+
+pub type Findings {
+    problems: List[String],
+    /// What this run cannot show either way.
+    unsure: List[String],
+    notes: List[String]
+}
+
+fn say(mut out: List[String], take line: String) {
+    list.push(mut out, take line)
+}
+
+/// Every node must complete something, and do so while a partition cuts it
+/// off if `through_cuts`. A run in which nothing was answered passes several
+/// of Maelstrom's checkers.
+fn available(h: history.History, nodes: u64, through_cuts: bool, mut out: Findings) {
+    let mut least: Option[u64] = None
+    for node in 0 .. nodes {
+        let mut tried = 0u64
+        let mut done = 0u64
+        let mut tried_apart = 0u64
+        let mut done_apart = 0u64
+        for op in h.ops {
+            if op.node != node || op.f == ":crash" {
+                continue
+            }
+            tried += 1
+            if op.apart {
+                tried_apart += 1
+            }
+            if op.outcome == Done {
+                done += 1
+                if op.apart {
+                    done_apart += 1
+                }
+            }
+        }
+        if tried == 0 {
+            say(mut out.unsure, "n\(node) was never asked anything")
+        } else if done == 0 {
+            say(mut out.problems, "n\(node) completed none of \(tried) operations")
+        }
+        if !through_cuts || tried_apart == 0 {
+            continue
+        }
+        if done_apart == 0 {
+            say(
+                mut out
+                    .problems, "n\(node) completed none of \(tried_apart) operations while cut off",
+            )
+        }
+        least = Some(order.min(done_apart, option.unwrap_or(least, done_apart)))
+    }
+    if let Some(n) = least {
+        say(mut out.notes, "each node cut off still completed at least \(n) operations")
+    }
+}
+
+fn broadcast(h: history.History, nodes: u64, mut out: Findings) {
+    let mut attempted: List[i64] = list.new()
+    let mut confirmed: List[i64] = list.new()
+    let mut seen: List[checks.broadcast.Read] = list.new()
+    let mut last: List[checks.broadcast.Read] = list.new()
+    let mut waits: List[i64] = list.new()
+    for op in h.ops {
+        if op.f == ":broadcast" {
+            if let Int(v) = op.asked {
+                list.push(mut attempted, v)
+                if op.outcome == Done {
+                    list.push(mut confirmed, v)
+                    list.push(mut waits, op.done_ns - op.asked_ns)
+                }
+            }
+        } else if op.f == ":read" && op.outcome == Done {
+            let read = checks.broadcast.Read(node: op.node, values: edn.integers(op.got))
+            if op.final {
+                list.push(mut last, clone(read))
+            }
+            list.push(mut seen, take read)
+        }
+    }
+    for take p in checks.broadcast.reads(attempted, seen) {
+        say(mut out.problems, take p)
+    }
+    for take p in checks.broadcast.finals(confirmed, nodes, last) {
+        say(mut out.problems, take p)
+    }
+    list.sort_ordered(mut waits)
+    if !list.is_empty(waits) {
+        let half = waits[list.len(waits) / 2] / 1000000
+        say(
+            mut out
+                .notes, "\(list.len(confirmed)) values on all \(nodes) nodes at the end, acknowledged after a median of \(half) ms",
+        )
+    }
+}
+
+fn counter(h: history.History, nodes: u64, mut out: Findings) {
+    let mut certain = 0i64
+    let mut possible: List[i64] = list.new()
+    let mut last: List[(u64, i64)] = list.new()
+    for op in h.ops {
+        if op.f == ":add" {
+            if let Int(delta) = op.asked {
+                match op.outcome {
+                    Done => {
+                        certain += delta
+                    },
+                    Unsure => list.push(mut possible, delta),
+                    Refused => (),
+                }
+            }
+        } else if op.final && op.outcome == Done {
+            if let Int(total) = op.got {
+                list.push(mut last, (op.node, total))
+            }
+        }
+    }
+    for take p in checks.counter.finals(certain, possible, nodes, last) {
+        say(mut out.problems, take p)
+    }
+    say(mut out.notes, "all \(nodes) nodes end at \(certain)")
+}
+
+fn accesses(e: edn.Edn) -> List[checks.txn.Access] {
+    let mut out: List[checks.txn.Access] = list.new()
+    if let Seq(ops) = e {
+        for op in ops {
+            if let Seq(parts) = op {
+                if list.len(parts) == 3 {
+                    if let Int(key) = parts[1] {
+                        list.push(
+                            mut out,
+                            checks.txn.Access(
+                                writes: edn.name(parts[0]) == ":w",
+                                key,
+                                value: edn.integer(parts[2]),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn transactions(h: history.History, read_committed: bool, results: String, mut out: Findings) {
+    let mut txns: List[checks.txn.Txn] = list.new()
+    for op in h.ops {
+        let (ops, outcome): (List[checks.txn.Access], checks.txn.Outcome) = match op.outcome {
+            Done => (accesses(op.got), Committed),
+            Refused => (accesses(op.asked), Aborted),
+            Unsure => (accesses(op.asked), Unknown),
+        }
+        list.push(mut txns, checks.txn.Txn(ops, outcome))
+    }
+    for take p in checks.txn.judge(txns, read_committed) {
+        say(mut out.problems, take p)
+    }
+    say(
+        mut out.notes,
+        if read_committed {
+            "\(list.len(txns)) transactions read their own writes and only final ones of others"
+        } else {
+            "\(list.len(txns)) transactions read their own writes"
+        },
+    )
+    if hidden_timeout(results) {
+        say(mut out.unsure, "Elle gave up on part of its search for cycles")
+    }
+}
+
+/// Maelstrom removes a search timeout from Elle's result and then calls it
+/// valid. What stays is an empty map where a finished search leaves `nil`.
+pub fn hidden_timeout(results: String) -> bool {
+    std.string.contains(results, ":anomaly-types (), :anomalies {}")
+}
+
+/// `log` is Maelstrom's network log, or `None` for runs that are timed.
+pub fn check(
+    s: plan.Stage,
+    h: history.History,
+    results: String,
+    log: Option[List[wire.Event]],
+) -> Findings {
+    let nodes = plan.nodes(s)
+    let mut out = Findings(problems: list.new(), unsure: list.new(), notes: list.new())
+    available(h, nodes, s.workload != "kafka", mut out)
+    if s.workload == "broadcast" {
+        broadcast(h, nodes, mut out)
+    } else if s.workload == "g-counter" {
+        counter(h, nodes, mut out)
+    } else if s.workload == "txn-rw-register" {
+        transactions(h, std.string.contains(s.args, "read-committed"), results, mut out)
+    }
+    if let Some(events) = log {
+        let answers = wire.answers(events)
+        for p in answers.problems {
+            say(mut out.problems, clone(p))
+        }
+        if answers.unanswered > 0 {
+            say(
+                mut out
+                    .notes, "\(answers.unanswered) requests had no reply, so their outcome is unknown",
+            )
+        }
+        if s.workload == "kafka" {
+            let c = wire.commits(events)
+            for p in c.problems {
+                say(mut out.problems, clone(p))
+            }
+            say(mut out.notes, "\(c.listings) listings agree with \(c.commits) commits")
+        }
+        if h.cuts > 0 {
+            let l = wire.losses(events)
+            if l.between_nodes == 0 {
+                say(mut out.notes, "nodes never message each other, so a cut has nothing to drop")
+            } else if l.lost == 0 {
+                say(mut out.unsure, "no message met a cut")
+            } else {
+                say(mut out.notes, "the cuts dropped \(l.lost) messages between nodes")
+            }
+        }
+    }
+    out
+}
+
+fn history_of(lines: String) -> history.History {
+    history.read(lines, 2)
+}
+
+const SILENT: String =
+    "{:index 0, :time 1, :type :invoke, :process 0, :f :generate, :value nil}\n{:index 1, :time 2, :type :ok, :process 0, :f :generate, :value \"a\"}\n{:index 2, :time 3, :type :info, :process :nemesis, :f :start-partition, :value [:isolated {\"n0\" #{\"n1\"}, \"n1\" #{\"n0\"}}]}\n{:index 3, :time 4, :type :invoke, :process 1, :f :generate, :value nil}\n{:index 4, :time 5, :type :info, :process 1, :f :generate, :value nil, :error :net-timeout}\n"
+
+const FAIR: String =
+    "{:index 5, :time 6, :type :info, :process :nemesis, :f :stop-partition, :value :network-healed}\n{:index 6, :time 7, :type :invoke, :process 3, :f :generate, :value nil}\n{:index 7, :time 8, :type :ok, :process 3, :f :generate, :value \"b\"}\n"
+
+/// Maelstrom calls both runs valid: no ID repeats.
+@test
+fn a_node_that_answers_nothing_or_only_when_connected_is_not_available() -> Result[(), ()] {
+    for (lines, problems) in [(SILENT, 2u64), ("\(SILENT)\(FAIR)", 1u64)] {
+        let mut out = Findings(problems: list.new(), unsure: list.new(), notes: list.new())
+        available(history_of(lines), 2, true, mut out)
+        assert(list.len(out.problems) == problems)
+    }
+    Ok(())
+}
+
+/// The two texts Maelstrom 0.2.4 writes for these outcomes.
+@test
+fn a_search_timeout_that_maelstrom_drops_stays_visible() -> Result[(), ()] {
+    assert(hidden_timeout("{:workload {:valid? true, :anomaly-types (), :anomalies {}}}"))
+    assert(!hidden_timeout("{:workload {:valid? true, :anomaly-types (), :anomalies nil}}"))
+    Ok(())
+}

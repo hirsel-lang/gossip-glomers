@@ -61,6 +61,13 @@ pkg_v1.Lock(
             ),
             edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
         )),
+        ("local/checks@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "packages/checks",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/counter@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -87,7 +94,7 @@ pkg_v1.Lock(
                 version: "0.1.0",
                 dir: "laws",
             ),
-            edges: ["local/glomers@0", "local/maelstrom@0", "local/maelstrom_sim@0", "std@1"],
+            edges: ["local/checks@0", "local/glomers@0", "local/maelstrom@0", "local/maelstrom_sim@0", "std@1"],
         )),
         ("local/log_local@0", LockRow(
             kind: Member(
@@ -164,7 +171,7 @@ pkg_v1.Lock(
                 version: "0.1.0",
                 dir: "tools/stages",
             ),
-            edges: ["std@1"],
+            edges: ["local/checks@0", "std@1"],
         )),
         ("local/txn_each@0", LockRow(
             kind: Member(

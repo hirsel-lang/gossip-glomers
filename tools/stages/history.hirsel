@@ -1,0 +1,104 @@
+pub type Outcome: plain + key + send = Done | Refused | Unsure
+
+/// One client operation from Maelstrom's `history.edn`.
+pub type Op {
+    node: u64,
+    f: String,
+    asked: edn.Edn,
+    /// The reply's value, when there was one.
+    got: edn.Edn,
+    outcome: Outcome,
+    /// Part of the reads Maelstrom makes at the end, after the network healed.
+    final: bool,
+    /// Asked while a partition kept its node from another node.
+    apart: bool,
+    asked_ns: i64,
+    done_ns: i64
+}
+
+pub type History {
+    ops: List[Op],
+    /// Partitions that separated at least two nodes, and those that did not.
+    cuts: u64,
+    empty_cuts: u64
+}
+
+fn number(e: edn.Edn, key: String) -> Option[i64] {
+    edn.integer(edn.field(e, key)?)
+}
+
+fn named(e: edn.Edn, key: String) -> String {
+    match edn.field(e, key) {
+        Some(v) => edn.name(v),
+        None => "",
+    }
+}
+
+fn value(e: edn.Edn) -> edn.Edn {
+    match edn.field(e, ":value") {
+        Some(v) => clone(v),
+        None => Nil,
+    }
+}
+
+/// Reads a history. An operation without a completion stays `Unsure`. Clients
+/// are spread over the nodes in order, and a crashed client's successor keeps
+/// its node.
+pub fn read(text: String, nodes: u64) -> History {
+    let s = string.as_bytes(text)
+    let mut at = 0u64
+    let mut ops: List[Op] = list.new()
+    let mut open: Map[i64, u64] = map.new()
+    let mut cuts = 0u64
+    let mut empty_cuts = 0u64
+    let mut apart: Map[String, ()] = map.new()
+    while let Some(e) = edn.read(s, mut at) {
+        let kind = named(e, ":type")
+        let f = named(e, ":f")
+        let Some(process) = number(e, ":process") else {
+            if f == ":stop-partition" {
+                apart = map.new()
+            } else if let Some(pairs) = wire.apart(value(e)) {
+                if list.is_empty(pairs) {
+                    empty_cuts += 1
+                } else {
+                    cuts += 1
+                }
+                for (to, from) in pairs {
+                    map.insert(mut apart, clone(to), ())
+                    map.insert(mut apart, clone(from), ())
+                }
+            }
+            continue
+        }
+        let now = option.unwrap_or(number(e, ":time"), 0)
+        if kind == ":invoke" {
+            let wide: u64 = int.narrow(process)
+            let node = wide % nodes
+            map.insert(mut open, process, list.len(ops))
+            list.push(
+                mut ops,
+                Op(
+                    node,
+                    f: take f,
+                    asked: value(e),
+                    got: Nil,
+                    outcome: Unsure,
+                    final: named(e, ":final?") == "true",
+                    apart: option.is_some(map.get(apart, "n\(node)")),
+                    asked_ns: now,
+                    done_ns: now,
+                ),
+            )
+        } else if let Some(i) = map.remove(mut open, process) {
+            ops[i].done_ns = now
+            if kind == ":ok" {
+                ops[i].outcome = Done
+                ops[i].got = value(e)
+            } else if kind == ":fail" {
+                ops[i].outcome = Refused
+            }
+        }
+    }
+    History(ops: take ops, cuts, empty_cuts)
+}

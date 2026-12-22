@@ -10,90 +10,37 @@ fn start(take config: maelstrom_sim.cluster.Config, strategy: glomers.txn.Strate
     )
 }
 
-/// Checks read committed on writes whose values are all different: nobody reads
-/// a value its transaction replaced, reads see the transaction's own writes,
-/// and no two transactions, directly or through others, read from each other.
+/// Every transaction answers at once, and together they are read committed.
 fn judge(ops: List[maelstrom_sim.cluster.Operation]) -> List[String] {
     let mut problems: List[String] = list.new()
-    let mut writer: Map[(i64, i64), (u64, bool)] = map.new()
-    let mut done: List[List[client.Access]] = list.new()
+    let mut txns: List[checks.txn.Txn] = list.new()
     for i in 0 .. list.len(ops) {
         match ops[i].answer {
-            Some((at, body)) if at == ops[i].asked_ms => list.push(mut done, client.accesses(body)),
+            Some(
+                (at, body),
+            ) if at
+                == ops[i]
+                    .asked_ms => list.push(
+                mut txns,
+                checks.txn.Txn(ops: client.accesses(body), outcome: Committed),
+            ),
             _ => {
                 list.push(mut problems, "transaction \(i) waited: \(ops[i].body)")
-                list.push(mut done, list.new())
+                list.push(
+                    mut txns,
+                    checks.txn.Txn(ops: client.accesses(ops[i].body), outcome: Unknown),
+                )
             },
         }
-        for j in 0 .. list.len(done[i]) {
-            let a = done[i][j]
-            if a.writes {
-                let mut last = true
-                for k in j + 1 .. list.len(done[i]) {
-                    last = last && !(done[i][k].writes && done[i][k].key == a.key)
-                }
-                map.insert(mut writer, (a.key, option.unwrap(a.value)), (i, last))
-            }
-        }
     }
-    let mut reads_from: List[List[u64]] = list.new()
-    for i in 0 .. list.len(done) {
-        list.push(mut reads_from, list.new())
-        let mut own: Map[i64, i64] = map.new()
-        for a in done[i] {
-            if a.writes {
-                map.insert(mut own, a.key, option.unwrap(a.value))
-                continue
-            }
-            if let Some(mine) = map.get(own, a.key) {
-                if a.value != Some(mine) {
-                    list.push(mut problems, "transaction \(i) missed its own write to \(a.key)")
-                }
-                continue
-            }
-            let Some(value) = a.value else {
-                continue
-            }
-            match map.get(writer, (a.key, value)) {
-                Some((from, last)) => {
-                    if !last {
-                        list.push(
-                            mut problems, "transaction \(i) read \(value) at \(a.key), which \(from) replaced",
-                        )
-                    }
-                    list.push(mut reads_from[i], from)
-                },
-                None => list.push(mut problems, "transaction \(i) read \(value), never written"),
-            }
-        }
-    }
-    for i in 0 .. list.len(done) {
-        if reaches(reads_from, i) {
-            list.push(mut problems, "transaction \(i) reads from itself through others")
-        }
+    for take p in checks.txn.judge(txns, true) {
+        list.push(mut problems, take p)
     }
     problems
 }
 
-fn reaches(edges: List[List[u64]], start: u64) -> bool {
-    let mut seen: Map[u64, ()] = map.new()
-    let mut todo: List[u64] = clone(edges[start])
-    while let Some(i) = list.pop(mut todo) {
-        if i == start {
-            return true
-        }
-        if option.is_none(map.get(seen, i)) {
-            map.insert(mut seen, i, ())
-            for next in edges[i] {
-                list.push(mut todo, next)
-            }
-        }
-    }
-    false
-}
-
 /// The value each node holds for each key.
-fn finals(mut c: Cluster, keys: String) -> List[List[client.Access]] {
+fn finals(mut c: Cluster, keys: String) -> List[List[checks.txn.Access]] {
     let first = list.len(maelstrom_sim.cluster.operations(c))
     let nodes = maelstrom_sim.cluster.node_count(c)
     for i in 0 .. nodes {
@@ -101,7 +48,7 @@ fn finals(mut c: Cluster, keys: String) -> List[List[client.Access]] {
     }
     let now = maelstrom_sim.cluster.now_ms(c)
     maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(now))
-    let mut out: List[List[client.Access]] = list.new()
+    let mut out: List[List[checks.txn.Access]] = list.new()
     for i in 0 .. nodes {
         match maelstrom_sim.cluster.operations(c)[first + i].answer {
             Some((_, body)) => list.push(mut out, client.accesses(body)),

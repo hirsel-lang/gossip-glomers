@@ -39,9 +39,22 @@ fn broken(take s: Stage) -> Stage {
     out
 }
 
+/// How many nodes a stage runs.
+pub fn nodes(s: Stage) -> u64 {
+    let flag = "--node-count "
+    let from = option.unwrap(std.string.find(s.args, 0, flag)) + string.byte_len(flag)
+    let to = option.unwrap_or(std.string.find(s.args, from, " "), string.byte_len(s.args))
+    let parsed: Result[u64, ParseError] = int.parse(string.slice(s.args, from, to))
+    result.unwrap(parsed)
+}
+
 const WIDE: String = "--node-count 25 --time-limit 20 --rate 100 --latency 100"
 
 const KAFKA: String = "--concurrency 2n --time-limit 20 --rate 1000"
+
+// Half of the ways Maelstrom partitions two or three nodes separate nobody, so
+// these runs partition more often than every ten seconds.
+const CUT: String = "--nemesis partition --nemesis-interval 3"
 
 const TXN: String = "--time-limit 20 --rate 1000 --concurrency 2n --availability total"
 
@@ -52,8 +65,7 @@ pub fn stages() -> List[Stage] {
         stage(
             "2",
             "unique_ids",
-            "unique-ids",
-            "--node-count 3 --time-limit 30 --rate 1000 --availability total --nemesis partition",
+            "unique-ids", "--node-count 3 --time-limit 30 --rate 1000 --availability total \(CUT)",
         ),
         stage("3a", "broadcast", "broadcast", "--node-count 1 --time-limit 20 --rate 10"),
         stage("3b", "broadcast", "broadcast", "--node-count 5 --time-limit 20 --rate 10"),
@@ -65,12 +77,7 @@ pub fn stages() -> List[Stage] {
         ),
         within(stage("3d", "broadcast_fast", "broadcast", WIDE), 30, 400, 600),
         within(stage("3e", "broadcast_batched", "broadcast", WIDE), 20, 1000, 2000),
-        stage(
-            "4",
-            "counter",
-            "g-counter",
-            "--node-count 3 --rate 100 --time-limit 20 --nemesis partition",
-        ),
+        stage("4", "counter", "g-counter", "--node-count 3 --rate 100 --time-limit 20 \(CUT)"),
         stage("5a", "log_local", "kafka", "--node-count 1 \(KAFKA)"),
         stage("5b", "log_slots", "kafka", "--node-count 2 \(KAFKA)"),
         stage("5c", "log_owners", "kafka", "--node-count 2 \(KAFKA)"),
@@ -87,12 +94,12 @@ pub fn stages() -> List[Stage] {
         stage(
             "6b-partition",
             "txn_each",
-            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-uncommitted --nemesis partition",
+            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-uncommitted \(CUT)",
         ),
         stage(
             "6c",
             "txn_final",
-            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-committed --nemesis partition",
+            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-committed \(CUT)",
         ),
     ]
 }
@@ -102,7 +109,7 @@ pub fn faulted() -> List[Stage] {
     [
         stage("3d-partition", "broadcast_fast", "broadcast", "\(WIDE) --nemesis partition"),
         stage("3e-partition", "broadcast_batched", "broadcast", "\(WIDE) --nemesis partition"),
-        stage("5c-partition", "log_owners", "kafka", "--node-count 2 \(KAFKA) --nemesis partition"),
+        stage("5c-partition", "log_owners", "kafka", "--node-count 2 \(KAFKA) \(CUT)"),
     ]
 }
 

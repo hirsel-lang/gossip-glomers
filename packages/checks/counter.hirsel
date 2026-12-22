@@ -1,0 +1,45 @@
+/// Every node's last read is the sum of the acknowledged additions plus some
+/// of those whose outcome is unknown. Maelstrom accepts a run in which a
+/// node's last read got no answer.
+pub fn finals(
+    certain: i64,
+    possible: List[i64],
+    nodes: u64,
+    last: List[(u64, i64)],
+) -> List[String] {
+    let mut sums: Map[i64, ()] = map.new()
+    map.insert(mut sums, certain, ())
+    for delta in possible {
+        let mut more: List[i64] = list.new()
+        for (sum, _) in sums {
+            list.push(mut more, sum + delta)
+        }
+        for sum in more {
+            map.insert(mut sums, sum, ())
+        }
+    }
+    let mut problems: List[String] = list.new()
+    for node in 0 .. nodes {
+        let mut answered = false
+        for (from, value) in last {
+            if from == node {
+                answered = true
+                if option.is_none(map.get(sums, value)) {
+                    list.push(mut problems, "n\(node) ends at \(value), not \(certain)")
+                }
+            }
+        }
+        if !answered {
+            list.push(mut problems, "n\(node) has no last read")
+        }
+    }
+    problems
+}
+
+@test
+fn a_final_count_may_only_differ_by_unanswered_additions() -> Result[(), ()] {
+    assert(list.is_empty(finals(10, [3, 4], 3, [(0, 10), (1, 14), (2, 17)])))
+    assert(finals(10, [3, 4], 1, [(0, 11)]) == ["n0 ends at 11, not 10"])
+    assert(finals(10, [], 2, [(0, 10)]) == ["n1 has no last read"])
+    Ok(())
+}

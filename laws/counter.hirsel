@@ -70,6 +70,55 @@ fn a_swap_with_a_lost_reply_counts_twice_unless_each_node_owns_a_subtotal() -> R
     Ok(())
 }
 
+/// The swap that adds 5 is held back until the node has given up on it and
+/// stored a later total. A counter that only grows makes the old swap fail.
+@test
+fn a_swap_that_arrives_late_cannot_undo_a_newer_one() -> Result[(), ()] {
+    let mut c = start(client.config(3, 1), Owned)
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(1000))
+    maelstrom_sim.cluster.apply(
+        glomers.counter.program(),
+        mut c,
+        Ask(0, 0, "{\"type\":\"add\",\"delta\":5}"),
+    )
+    let mut held: Option[u64] = None
+    while option.is_none(held) {
+        maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, Step)
+        for (id, p) in maelstrom_sim.cluster.flight(c) {
+            if p.to == maelstrom.kv.SEQUENTIAL && string.contains(p.line, "\"cas\"") {
+                held = Some(id)
+            }
+        }
+    }
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, Delay(option.unwrap(held), 5000))
+    maelstrom_sim.cluster.apply(
+        glomers.counter.program(),
+        mut c,
+        Ask(0, 0, "{\"type\":\"add\",\"delta\":3}"),
+    )
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(4000))
+    assert(option.is_some(maelstrom_sim.cluster.operations(c)[1].answer))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(20000))
+    assert(totals(mut c) == [Some(8)])
+    Ok(())
+}
+
+/// The counter only grows. Both the proof and the repair above rest on it.
+@test
+fn a_negative_addition_is_refused() -> Result[(), ()] {
+    let mut c = start(client.config(3, 1), Owned)
+    for delta in [5i64, -2] {
+        maelstrom_sim.cluster.apply(
+            glomers.counter.program(),
+            mut c,
+            Ask(0, 0, "{\"type\":\"add\",\"delta\":\(delta)}"),
+        )
+    }
+    assert(totals(mut c) == [Some(5)])
+    assert(client.kind(maelstrom_sim.cluster.operations(c)[1]) == Some("error"))
+    Ok(())
+}
+
 /// Random additions from three nodes through a storm. Every node must then
 /// report exactly the sum.
 pub fn campaign(seed: u64, strategy: glomers.counter.Strategy) -> client.Report {

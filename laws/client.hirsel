@@ -142,27 +142,20 @@ pub fn offset_of(body: String, key: String) -> Option[u64] {
     }
 }
 
-/// One operation of a transaction: whether it writes, its key and its value.
-pub type Access: plain + key + send {
-    writes: bool,
-    key: i64,
-    value: Option[i64]
-}
-
 /// The operations of a `txn` or `txn_ok` body.
-pub fn accesses(body: String) -> List[Access] {
+pub fn accesses(body: String) -> List[checks.txn.Access] {
     region r {
         let Ok(doc) = std.json.parse(r, body) else {
             fail("a body is not JSON: \(body)")
         }
         let ops = option.unwrap(std.json.field(doc, "txn"))
-        let mut out: List[Access] = list.new()
+        let mut out: List[checks.txn.Access] = list.new()
         for i in 0 .. option.unwrap(std.json.array_len(ops)) {
             let op = option.unwrap(std.json.array_get(ops, i))
             let name = option.unwrap(std.json.as_text(option.unwrap(std.json.array_get(op, 0))))
             let key = option.unwrap(std.json.as_i64(option.unwrap(std.json.array_get(op, 1))))
             let value = std.json.as_i64(option.unwrap(std.json.array_get(op, 2)))
-            list.push(mut out, Access(writes: name == "w", key, value))
+            list.push(mut out, checks.txn.Access(writes: name == "w", key, value))
         }
         out
     }

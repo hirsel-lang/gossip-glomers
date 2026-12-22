@@ -3,8 +3,8 @@ pkg_v1.Package(
     version: "0.1.0",
     min_hirsel: "0.6.0",
     charge: ChargeV1,
-    sources: [("main.hirsel", "main"), ("plan.hirsel", "plan"), ("verdict.hirsel", "verdict")],
-    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    sources: [("audit.hirsel", "audit"), ("edn.hirsel", "edn"), ("history.hirsel", "history"), ("main.hirsel", "main"), ("plan.hirsel", "plan"), ("verdict.hirsel", "verdict"), ("wire.hirsel", "wire")],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: [])), ("checks", Path(package: "local/checks", major: 0, path: "../../packages/checks", authority: []))],
     program: Some(Program(module: Some("main"))),
     tests: Some(Tests(sources: [], grants: [], runs: [])),
 )

@@ -314,7 +314,11 @@ fn encode(body: Body, mut b: std.json.Builder) {
 
 fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
     if kind == "add" {
-        Ok(Add(std.json.i64_field(body, "delta") ?=> Field))
+        let delta = std.json.i64_field(body, "delta") ?=> Field
+        if delta < 0 {
+            return Error(Invalid("this counter only grows"))
+        }
+        Ok(Add(delta))
     } else if kind == "read" {
         Ok(Read)
     } else {

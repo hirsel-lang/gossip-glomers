@@ -1,0 +1,15 @@
+pkg_v1.Package(
+    name: "local/checks",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    description: Some("What the challenges promise, checked on simulated and real histories."),
+    charge: ChargeV1,
+    sources: [
+        ("broadcast.hirsel", "broadcast"),
+        ("counter.hirsel", "counter"),
+        ("offsets.hirsel", "offsets"),
+        ("txn.hirsel", "txn"),
+    ],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(sources: [], grants: [], runs: [])),
+)

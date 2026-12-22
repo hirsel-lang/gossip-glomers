@@ -1,0 +1,169 @@
+/// The part of EDN that Maelstrom writes. Keywords, booleans and fractions are
+/// words, vectors, lists and sets are sequences, and tags are skipped.
+pub type Edn: key + send =
+    Nil
+    | Int(i64)
+    | Word(String)
+    | Text(String)
+    | Seq(List[Edn])
+    | Table(List[(Edn, Edn)])
+
+fn blank(b: u8) -> bool noalloc {
+    b == b' ' || b == b',' || b == b'\n' || b == b'\t' || b == b'\r'
+}
+
+fn ends(b: u8) -> bool noalloc {
+    blank(b)
+        || b == b')'
+        || b == b']'
+        || b == b'}'
+        || b == b'('
+        || b == b'['
+        || b == b'{'
+        || b == b'"'
+}
+
+fn skip(s: Bytes, mut at: u64) {
+    while at < list.len(s) && blank(s[at]) {
+        at += 1
+    }
+}
+
+fn word(s: Bytes, mut at: u64) -> String {
+    let from = at
+    while at < list.len(s) && !ends(s[at]) {
+        at += 1
+    }
+    string.lossy_utf8(list.slice(s, from, at))
+}
+
+fn text(s: Bytes, mut at: u64) -> Option[Edn] {
+    let mut out: Bytes = list.new()
+    at += 1
+    while at < list.len(s) && s[at] != b'"' {
+        if s[at] == b'\\' {
+            at += 1
+            if at >= list.len(s) {
+                return None
+            }
+        }
+        list.push(mut out, s[at])
+        at += 1
+    }
+    if at >= list.len(s) {
+        return None
+    }
+    at += 1
+    Some(Text(string.lossy_utf8(out)))
+}
+
+fn items(s: Bytes, mut at: u64, close: u8) -> Option[List[Edn]] {
+    let mut out: List[Edn] = list.new()
+    loop {
+        skip(s, mut at)
+        if at >= list.len(s) {
+            return None
+        }
+        if s[at] == close {
+            at += 1
+            return Some(take out)
+        }
+        list.push(mut out, read(s, mut at)?)
+    }
+}
+
+/// Reads the value at `at` and moves past it. `None` at the end, or when the
+/// text is cut short.
+pub fn read(s: Bytes, mut at: u64) -> Option[Edn] {
+    skip(s, mut at)
+    if at >= list.len(s) {
+        return None
+    }
+    let b = s[at]
+    if b == b'"' {
+        return text(s, mut at)
+    }
+    if b == b'[' || b == b'(' {
+        at += 1
+        let close = if b == b'[' {
+            b']'
+        } else {
+            b')'
+        }
+        return Some(Seq(items(s, mut at, close)?))
+    }
+    if b == b'{' {
+        at += 1
+        let mut flat = items(s, mut at, b'}')?
+        let mut out: List[(Edn, Edn)] = list.new()
+        while let Some(take value) = list.pop(mut flat) {
+            let key = list.pop(mut flat)?
+            list.push(mut out, (take key, take value))
+        }
+        list.reverse(mut out)
+        return Some(Table(take out))
+    }
+    if b == b'#' {
+        at += 1
+        if at < list.len(s) && s[at] == b'{' {
+            at += 1
+            return Some(Seq(items(s, mut at, b'}')?))
+        }
+        let _tag = word(s, mut at)
+        return read(s, mut at)
+    }
+    let name = word(s, mut at)
+    if string.is_empty(name) {
+        return None
+    }
+    if name == "nil" {
+        return Some(Nil)
+    }
+    let number: Result[i64, ParseError] = int.parse(name)
+    match number {
+        Ok(n) => Some(Int(n)),
+        Error(_) => Some(Word(take name)),
+    }
+}
+
+/// The value of keyword `key`.
+pub fn field(e: Edn, key: String) -> Option[View[Edn]] in e {
+    if let Table(pairs) = e {
+        for i in 0 .. list.len(pairs) {
+            if let Word(name) = pairs[i].0 {
+                if name == key {
+                    return Some(pairs[i].1)
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn integer(e: Edn) -> Option[i64] {
+    match e {
+        Int(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// The text of a string or a word.
+pub fn name(e: Edn) -> String {
+    match e {
+        Text(s) => clone(s),
+        Word(s) => clone(s),
+        _ => "",
+    }
+}
+
+pub fn integers(e: Edn) -> List[i64] {
+    let mut out: List[i64] = list.new()
+    if let Seq(all) = e {
+        for x in all {
+            if let Int(n) = x {
+                list.push(mut out, n)
+            }
+        }
+    }
+    out
+}

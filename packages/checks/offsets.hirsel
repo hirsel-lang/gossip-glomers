@@ -1,0 +1,87 @@
+/// A request to commit offsets. Times only need to be ordered.
+pub type Commit: send {
+    asked_at: u64,
+    acked_at: Option[u64],
+    offsets: List[(String, u64)]
+}
+
+/// A request for the committed offsets of `keys`, and what it returned.
+pub type Listing: send {
+    asked_at: u64,
+    answered_at: u64,
+    keys: List[String],
+    found: List[(String, u64)]
+}
+
+fn at(offsets: List[(String, u64)], key: String) -> Option[u64] {
+    for (k, offset) in offsets {
+        if k == key {
+            return Some(offset)
+        }
+    }
+    None
+}
+
+/// A committed offset lies between the largest one acknowledged before the
+/// question and the largest one requested before the answer, whichever nodes
+/// were asked. A client that starts there cannot be sent back. Maelstrom does
+/// not check committed offsets.
+pub fn committed(commits: List[Commit], listings: List[Listing]) -> List[String] {
+    let mut problems: List[String] = list.new()
+    for q in listings {
+        for key in q.keys {
+            let mut low: Option[u64] = None
+            let mut high: Option[u64] = None
+            for c in commits {
+                let Some(offset) = at(c.offsets, key) else {
+                    continue
+                }
+                if c.asked_at <= q.answered_at {
+                    high = Some(order.max(offset, option.unwrap_or(high, 0)))
+                }
+                if let Some(acked) = c.acked_at {
+                    if acked < q.asked_at {
+                        low = Some(order.max(offset, option.unwrap_or(low, 0)))
+                    }
+                }
+            }
+            match at(q.found, key) {
+                Some(got) => {
+                    if option.is_none(high)
+                        || got < option.unwrap_or(low, 0)
+                        || got > option.unwrap_or(high, 0) {
+                        list.push(mut problems, "\(key): committed offset \(got) is out of range")
+                    }
+                },
+                None => {
+                    if let Some(floor) = low {
+                        list.push(mut problems, "\(key): committed offset \(floor) is gone")
+                    }
+                },
+            }
+        }
+    }
+    problems
+}
+
+fn ask(asked_at: u64, found: List[(String, u64)]) -> List[Listing] {
+    [Listing(asked_at, answered_at: asked_at + 1, keys: ["a"], found: clone(found))]
+}
+
+@test
+fn a_committed_offset_never_goes_back_or_vanishes() -> Result[(), ()] {
+    let commits: List[
+        Commit,
+    ] = [
+        Commit(asked_at: 1, acked_at: Some(2), offsets: [("a", 5)]),
+        Commit(asked_at: 3, acked_at: None, offsets: [("a", 8)]),
+        Commit(asked_at: 4, acked_at: Some(6), offsets: [("a", 3)]),
+    ]
+    assert(list.is_empty(committed(commits, ask(7, [("a", 5)]))))
+    assert(list.is_empty(committed(commits, ask(7, [("a", 8)]))))
+    assert(list.is_empty(committed(commits, ask(0, []))))
+    assert(committed(commits, ask(7, [("a", 3)])) == ["a: committed offset 3 is out of range"])
+    assert(committed(commits, ask(7, [("a", 9)])) == ["a: committed offset 9 is out of range"])
+    assert(committed(commits, ask(7, [])) == ["a: committed offset 5 is gone"])
+    Ok(())
+}

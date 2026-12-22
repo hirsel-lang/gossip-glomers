@@ -4,6 +4,7 @@ pkg_v1.Workspace(
         "packages/maelstrom_stdio",
         "packages/maelstrom_sim",
         "packages/glomers",
+        "packages/checks",
         "laws",
         "playground",
         "nodes/echo",
