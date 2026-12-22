@@ -1,0 +1,69 @@
+/// A log held in the memory of a single node.
+pub type State: send {
+    logs: Map[String, List[i64]],
+    committed: Map[String, u64]
+}
+
+pub fn new() -> State {
+    State(logs: map.new(), committed: map.new())
+}
+
+fn on(
+    mut s: State,
+    mut n: maelstrom.node.Node[log.Body, ()],
+    take e: maelstrom.node.Event[log.Body, ()],
+) {
+    let Asked(request, take body) = e else {
+        return
+    }
+    match body {
+        Send(key, message) => {
+            let offset = map.update_or_insert(
+                mut s.logs,
+                clone(key),
+                list.new(),
+                fn(mut entries) -> u64 {
+                    list.push(mut entries, message)
+                    list.len(entries) - 1
+                },
+            )
+            maelstrom.node.reply(mut n, request, SendOk(offset))
+        },
+        Poll(wants) => {
+            let mut found: List[log.Run] = list.new()
+            for (key, from) in wants {
+                if let Some(entries) = map.get(s.logs, key) {
+                    list.push(mut found, log.run(key, entries, from))
+                }
+            }
+            maelstrom.node.reply(mut n, request, PollOk(take found))
+        },
+        Commit(offsets) => {
+            for (key, offset) in offsets {
+                map.update_or_insert(
+                    mut s.committed,
+                    clone(key),
+                    0,
+                    fn(mut at) {
+                        at = order.max(at, offset)
+                    },
+                )
+            }
+            maelstrom.node.reply(mut n, request, CommitOk)
+        },
+        Committed(keys) => {
+            let mut found: log.Offsets = list.new()
+            for key in keys {
+                if let Some(at) = map.get(s.committed, key) {
+                    list.push(mut found, (clone(key), at))
+                }
+            }
+            maelstrom.node.reply(mut n, request, CommittedOk(take found))
+        },
+        _ => (),
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, log.Body, ()] {
+    maelstrom.node.Program(codec: log.codec(), on)
+}

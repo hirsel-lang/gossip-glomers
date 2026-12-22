@@ -22,6 +22,13 @@ pkg_v1.Lock(
             ),
             edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
         )),
+        ("local/counter@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/counter",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
         ("local/echo@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -43,6 +50,27 @@ pkg_v1.Lock(
             ),
             edges: ["local/glomers@0", "local/maelstrom@0", "local/maelstrom_sim@0", "std@1"],
         )),
+        ("local/log_local@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/log_local",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/log_owners@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/log_owners",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/log_slots@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/log_slots",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
         ("local/maelstrom@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -63,6 +91,27 @@ pkg_v1.Lock(
                 dir: "packages/maelstrom_stdio",
             ),
             edges: ["local/maelstrom@0", "std@1"],
+        )),
+        ("local/txn_each@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/txn_each",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/txn_final@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/txn_final",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/unique_ids@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/unique_ids",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
         )),
         ("std@1", LockRow(
             kind: Toolchain,

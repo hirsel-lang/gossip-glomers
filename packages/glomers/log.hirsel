@@ -1,0 +1,200 @@
+/// Offsets by key.
+pub type Offsets = List[(String, u64)]
+
+/// Consecutive messages of one key, starting at `from`.
+pub type Run: key + send {
+    key: String,
+    from: u64,
+    messages: List[i64]
+}
+
+/// The messages every log strategy speaks. The strategies are `log_local`,
+/// `log_slots` and `log_owners`.
+pub type Body: send =
+    Send(String, i64)
+    | SendOk(u64)
+    | Poll(Offsets)
+    | PollOk(List[Run])
+    | Commit(Offsets)
+    | CommitOk
+    | Committed(List[String])
+    | CommittedOk(Offsets)
+    | Kv(maelstrom.kv.Op)
+    | KvOk(maelstrom.kv.Reply)
+
+/// The most messages of one key in one poll reply.
+pub const POLL_LIMIT: u64 = 64
+
+/// The part of a log a poll from `from` returns.
+pub fn run(key: String, entries: List[i64], from: u64) -> Run {
+    let mut messages: List[i64] = list.new()
+    let end = order.min(list.len(entries), int.saturating_add(from, POLL_LIMIT))
+    for i in order.min(from, end) .. end {
+        list.push(mut messages, entries[i])
+    }
+    Run(key: clone(key), from, messages: take messages)
+}
+
+pub fn parse_offset(text: String) -> u64 {
+    let parsed: Result[u64, ParseError] = int.parse(text)
+    result.unwrap_or(parsed, 0)
+}
+
+/// The integers of a JSON array this program stored itself.
+pub fn integers(body: String) -> List[i64] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("log: a stored value is not JSON: \(body)")
+        }
+        let mut out: List[i64] = list.new()
+        for i in 0 .. option.unwrap_or(std.json.array_len(doc), 0) {
+            let item = option.unwrap(std.json.array_get(doc, i))
+            list.push(mut out, option.unwrap(std.json.as_i64(item)))
+        }
+        out
+    }
+}
+
+fn malformed() -> maelstrom.node.Problem {
+    Field(UnexpectedKind)
+}
+
+fn offsets(body: std.json.Json) -> Result[Offsets, maelstrom.node.Problem] {
+    let Obj(members) = std.json.object_field(body, "offsets") ?=> Field else {
+        return Error(malformed())
+    }
+    let mut out: Offsets = list.new()
+    for m in members {
+        let Some(offset) = std.json.as_u64(m.value) else {
+            return Error(malformed())
+        }
+        list.push(mut out, (clone(text.as_string(m.key)), offset))
+    }
+    Ok(take out)
+}
+
+/// Reads `[[offset, message], ...]`, whose offsets must be consecutive.
+fn decode_run(key: String, x: std.json.Json) -> Option[Run] {
+    let mut from = 0u64
+    let mut messages: List[i64] = list.new()
+    for i in 0 .. std.json.array_len(x)? {
+        let pair = std.json.array_get(x, i)?
+        let offset = std.json.as_u64(std.json.array_get(pair, 0)?)?
+        if i == 0 {
+            from = offset
+        } else if offset != from + i {
+            return None
+        }
+        list.push(mut messages, std.json.as_i64(std.json.array_get(pair, 1)?)?)
+    }
+    Some(Run(key: clone(key), from, messages: take messages))
+}
+
+fn runs(body: std.json.Json) -> Result[List[Run], maelstrom.node.Problem] {
+    let Obj(members) = std.json.object_field(body, "msgs") ?=> Field else {
+        return Error(malformed())
+    }
+    let mut out: List[Run] = list.new()
+    for m in members {
+        let Some(take r) = decode_run(text.as_string(m.key), m.value) else {
+            return Error(malformed())
+        }
+        list.push(mut out, take r)
+    }
+    Ok(take out)
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    if kind == "send" {
+        let key = std.json.text_field(body, "key") ?=> Field
+        Ok(Send(take key, std.json.i64_field(body, "msg") ?=> Field))
+    } else if kind == "send_ok" {
+        Ok(SendOk(std.json.u64_field(body, "offset") ?=> Field))
+    } else if kind == "poll" {
+        Ok(Poll(offsets(body)?))
+    } else if kind == "poll_ok" {
+        Ok(PollOk(runs(body)?))
+    } else if kind == "commit_offsets" {
+        Ok(Commit(offsets(body)?))
+    } else if kind == "commit_offsets_ok" {
+        Ok(CommitOk)
+    } else if kind == "list_committed_offsets" {
+        Ok(Committed(maelstrom.node.texts(body, "keys")?))
+    } else if kind == "list_committed_offsets_ok" {
+        Ok(CommittedOk(offsets(body)?))
+    } else {
+        Ok(KvOk(maelstrom.kv.decode(kind, body)?))
+    }
+}
+
+fn encode_offsets(mut b: std.json.Builder, xs: Offsets) {
+    std.json.builder_field_object(mut b, "offsets")
+    for (key, offset) in xs {
+        std.json.builder_field_u64(mut b, key, offset)
+    }
+    std.json.end_object(mut b)
+}
+
+fn encode_runs(mut b: std.json.Builder, xs: List[Run]) {
+    std.json.builder_field_object(mut b, "msgs")
+    for x in xs {
+        std.json.builder_field_array(mut b, x.key)
+        for i in 0 .. list.len(x.messages) {
+            std.json.begin_array(mut b)
+            std.json.builder_u64(mut b, x.from + i)
+            std.json.builder_i64(mut b, x.messages[i])
+            std.json.end_array(mut b)
+        }
+        std.json.end_array(mut b)
+    }
+    std.json.end_object(mut b)
+}
+
+fn kind(mut b: std.json.Builder, name: String) {
+    std.json.builder_field_str(mut b, "type", name)
+}
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    match body {
+        Send(key, message) => {
+            kind(mut b, "send")
+            std.json.builder_field_str(mut b, "key", key)
+            std.json.builder_field_i64(mut b, "msg", message)
+        },
+        SendOk(offset) => {
+            kind(mut b, "send_ok")
+            std.json.builder_field_u64(mut b, "offset", offset)
+        },
+        Poll(xs) => {
+            kind(mut b, "poll")
+            encode_offsets(mut b, xs)
+        },
+        PollOk(xs) => {
+            kind(mut b, "poll_ok")
+            encode_runs(mut b, xs)
+        },
+        Commit(xs) => {
+            kind(mut b, "commit_offsets")
+            encode_offsets(mut b, xs)
+        },
+        CommitOk => kind(mut b, "commit_offsets_ok"),
+        Committed(keys) => {
+            kind(mut b, "list_committed_offsets")
+            std.json.builder_field_array(mut b, "keys")
+            for key in keys {
+                std.json.builder_string(mut b, key)
+            }
+            std.json.end_array(mut b)
+        },
+        CommittedOk(xs) => {
+            kind(mut b, "list_committed_offsets_ok")
+            encode_offsets(mut b, xs)
+        },
+        Kv(op) => maelstrom.kv.encode(op, mut b),
+        KvOk(_) => fail("log: only services send this"),
+    }
+}
+
+pub fn codec() -> maelstrom.node.Codec[Body] {
+    maelstrom.node.Codec(encode, decode)
+}

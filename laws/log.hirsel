@@ -1,0 +1,271 @@
+type Strategy: plain + key + send = Local | Slots | Owners
+
+type Sent {
+    key: String,
+    message: i64,
+    asked_ms: u64,
+    /// The time and offset of the acknowledgement.
+    kept: Option[(u64, u64)]
+}
+
+fn keys() -> List[String] {
+    ["a", "b", "c"]
+}
+
+fn reply(op: maelstrom_sim.cluster.Operation) -> Option[(u64, glomers.log.Body)] {
+    let (at, body) = op.answer?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        let kind = option.unwrap(result.ok(std.json.text_field(doc, "type")))
+        match glomers.log.codec().decode(kind, doc) {
+            Ok(take decoded) => Some((at, take decoded)),
+            Error(_) => None,
+        }
+    }
+}
+
+fn poll(keys: List[String], from: u64) -> String {
+    let mut body = "{\"type\":\"poll\",\"offsets\":{"
+    for i in 0 .. list.len(keys) {
+        string.push(
+            mut body,
+            if i > 0 {
+                ","
+            } else {
+                ""
+            },
+        )
+        string.push(mut body, "\"\(keys[i])\":\(from)")
+    }
+    string.push(mut body, "}}")
+    body
+}
+
+/// Checks a finished run against one log per key: an offset holds one message,
+/// a message has one offset, acknowledged messages stay, a message sent after
+/// another was acknowledged comes later, and commits never go back.
+fn judge(ops: List[maelstrom_sim.cluster.Operation], last: u64) -> List[String] {
+    let mut problems: List[String] = list.new()
+    let mut held: Map[(String, u64), i64] = map.new()
+    let mut places: Map[i64, u64] = map.new()
+    let mut read_back: Map[i64, ()] = map.new()
+    let mut sent: List[Sent] = list.new()
+    let mut observed: List[(String, u64, i64)] = list.new()
+    for i in 0 .. list.len(ops) {
+        let got = reply(ops[i])
+        if let Some(message) = client.integer(ops[i].body, "msg") {
+            let key = option.unwrap(client.text_member(ops[i].body, "key"))
+            let mut kept: Option[(u64, u64)] = None
+            if let Some((at, SendOk(offset))) = got {
+                kept = Some((at, offset))
+                list.push(mut observed, (clone(key), offset, message))
+            }
+            list.push(mut sent, Sent(key: take key, message, asked_ms: ops[i].asked_ms, kept))
+        }
+        if let Some((_, PollOk(runs))) = got {
+            for run in runs {
+                for j in 0 .. list.len(run.messages) {
+                    list.push(mut observed, (clone(run.key), run.from + j, run.messages[j]))
+                    if i >= last {
+                        map.insert(mut read_back, run.messages[j], ())
+                    }
+                }
+            }
+        }
+    }
+    for (key, offset, message) in observed {
+        if let Some(other) = map.get(held, (clone(key), offset)) {
+            if other != message {
+                list.push(mut problems, "\(key)/\(offset) holds \(other) and \(message)")
+            }
+        }
+        if let Some(other) = map.get(places, message) {
+            if other != offset {
+                list.push(mut problems, "\(key): \(message) is at \(other) and \(offset)")
+            }
+        }
+        map.insert(mut held, (clone(key), offset), message)
+        map.insert(mut places, message, offset)
+    }
+    for a in sent {
+        let Some((acked_ms, at)) = a.kept else {
+            continue
+        }
+        if option.is_none(map.get(read_back, a.message)) {
+            list.push(mut problems, "\(a.key): acknowledged \(a.message) is gone")
+        }
+        for b in sent {
+            if let Some((_, later)) = b.kept {
+                if a.key == b.key && acked_ms < b.asked_ms && later <= at {
+                    list.push(mut problems, "\(a.key): \(b.message) came before \(a.message)")
+                }
+            }
+        }
+    }
+    commits(ops, mut problems)
+    problems
+}
+
+/// A committed offset lies between the largest one acknowledged before the
+/// question and the largest one requested before the answer.
+fn commits(ops: List[maelstrom_sim.cluster.Operation], mut problems: List[String]) {
+    for q in ops {
+        let Some((answered_ms, CommittedOk(found))) = reply(q) else {
+            continue
+        }
+        for key in keys() {
+            let mut low: Option[u64] = None
+            let mut high: Option[u64] = None
+            for op in ops {
+                if !string.contains(op.body, "commit_offsets\"") {
+                    continue
+                }
+                let Some(asked) = client.offset_of(op.body, key) else {
+                    continue
+                }
+                if op.asked_ms <= answered_ms {
+                    high = Some(order.max(asked, option.unwrap_or(high, 0)))
+                }
+                if let Some((at, CommitOk)) = reply(op) {
+                    if at < q.asked_ms {
+                        low = Some(order.max(asked, option.unwrap_or(low, 0)))
+                    }
+                }
+            }
+            let mut got: Option[u64] = None
+            for (k, offset) in found {
+                if k == key {
+                    got = Some(offset)
+                }
+            }
+            let fits = match got {
+                Some(x) => {
+                    option.is_some(high)
+                        && x >= option.unwrap_or(low, 0)
+                        && x <= option.unwrap_or(high, 0)
+                },
+                None => option.is_none(low),
+            }
+            if !fits {
+                let shown = match got {
+                    Some(x) => "\(x)",
+                    None => "none",
+                }
+                list.push(mut problems, "\(key): committed offset \(shown) is out of range")
+            }
+        }
+    }
+}
+
+fn play[S, N](
+    mut c: maelstrom_sim.cluster.Cluster[S, glomers.log.Body, N],
+    seed: u64,
+) -> client.Report {
+    let mut plan = client.choices(seed)
+    let names = keys()
+    for i in 0u64 .. 90 {
+        let node = std.sim.world.pick(mut plan, 2)
+        let key = clone(names[std.sim.world.pick(mut plan, 3)])
+        let offset = std.sim.world.pick(mut plan, 12)
+        let body = match std.sim.world.pick(mut plan, 6) {
+            0 => poll(keys(), offset / 2),
+            1 => "{\"type\":\"commit_offsets\",\"offsets\":{\"\(key)\":\(offset)}}",
+            2 => "{\"type\":\"list_committed_offsets\",\"keys\":[\"a\",\"b\",\"c\"]}",
+            _ => "{\"type\":\"send\",\"key\":\"\(key)\",\"msg\":\(i)}",
+        }
+        maelstrom_sim.cluster.apply(mut c, Ask(node, node, body))
+        let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 80)
+        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+    }
+    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 60000))
+    let last = list.len(maelstrom_sim.cluster.operations(c))
+    for node in 0u64 .. 2 {
+        // Messages are still lost now and then, and a node may refuse.
+        let mut answered = false
+        while !answered {
+            maelstrom_sim.cluster.apply(mut c, Ask(9, node, poll(keys(), 0)))
+            let until = maelstrom_sim.cluster.now_ms(c) + 20000
+            maelstrom_sim.cluster.apply(mut c, RunTo(until))
+            let ops = maelstrom_sim.cluster.operations(c)
+            if let Some((_, PollOk(_))) = reply(ops[list.len(ops) - 1]) {
+                answered = true
+            }
+        }
+    }
+    client.Report(
+        problems: judge(maelstrom_sim.cluster.operations(c), last),
+        history: clone(maelstrom_sim.cluster.history(c)),
+    )
+}
+
+/// Random sends, polls and commits at two nodes through a storm.
+pub fn campaign(seed: u64, strategy: Strategy) -> client.Report {
+    let config = client.storm(seed, 2)
+    match strategy {
+        Local => {
+            let program = glomers.log_local.program()
+            let mut c = maelstrom_sim.cluster.new(
+                take config,
+                program,
+                fn(_) {
+                    glomers.log_local.new()
+                },
+            )
+            play(mut c, seed)
+        },
+        Slots => {
+            let program = glomers.log_slots.program()
+            let mut c = maelstrom_sim.cluster.new(
+                take config,
+                program,
+                fn(i) {
+                    glomers.log_slots.new("\(i)")
+                },
+            )
+            play(mut c, seed)
+        },
+        Owners => {
+            let program = glomers.log_owners.program()
+            let mut c = maelstrom_sim.cluster.new(
+                take config,
+                program,
+                fn(_) {
+                    glomers.log_owners.new()
+                },
+            )
+            play(mut c, seed)
+        },
+    }
+}
+
+@test
+fn two_nodes_give_one_offset_to_two_messages_unless_they_share_the_log() -> Result[(), ()] {
+    let alone = campaign(1, Local)
+    assert(option.is_some(list.position(
+        alone.problems,
+        fn(p) {
+            string.contains(p, " holds ")
+        },
+    )))
+    client.accept("slots", 1, campaign(1, Slots))
+    client.accept("owners", 1, campaign(1, Owners))
+    Ok(())
+}
+
+@test
+fn shared_slots_keep_one_log_through_storms() -> Result[(), ()] {
+    for seed in 0u64 .. 24 {
+        client.accept("slots", seed, campaign(seed, Slots))
+    }
+    Ok(())
+}
+
+@test
+fn owners_keep_one_log_through_storms() -> Result[(), ()] {
+    for seed in 0u64 .. 24 {
+        client.accept("owners", seed, campaign(seed, Owners))
+    }
+    Ok(())
+}

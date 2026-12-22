@@ -1,0 +1,327 @@
+/// `Shared` keeps one total that every node swaps. A swap whose reply is lost
+/// runs twice, and a read may be old. `Owned` gives each node a subtotal that
+/// only it advances, and reads them all after a write that forces recency.
+pub type Strategy: plain + key + send = Shared | Owned
+
+pub type Body =
+    Add(i64)
+    | AddOk
+    | Read
+    | ReadOk(i64)
+    | Kv(maelstrom.kv.Op)
+    | KvOk(maelstrom.kv.Reply)
+
+/// Why a request to `seq-kv` was made.
+pub type Note: key + send =
+    Fetch(maelstrom.node.Request, i64)
+    | Apply(maelstrom.node.Request, i64, i64)
+    | Glance(maelstrom.node.Request)
+    | Learn
+    | Store(i64)
+    | Sync(u64)
+    | Part(u64, u64)
+
+type Adding: send {
+    request: maelstrom.node.Request,
+    /// This node's subtotal once the addition is included.
+    target: i64
+}
+
+type Reading: send {
+    request: maelstrom.node.Request,
+    sum: i64,
+    left: u64,
+    tries: u64
+}
+
+/// `total` is the subtotal this node wants stored and `known` the subtotal it
+/// last saw stored. Subtotals only grow, so a value once replaced never returns
+/// and a delayed swap cannot undo a newer one.
+pub type State: send {
+    strategy: Strategy,
+    total: i64,
+    known: Option[i64],
+    busy: bool,
+    adding: List[Adding],
+    reading: Map[u64, Reading],
+    next: u64
+}
+
+type Node = maelstrom.node.Node[Body, Note]
+
+type Answer = Result[maelstrom.kv.Reply, maelstrom.node.Failure]
+
+const KV_TIMEOUT_MS: u64 = 500
+
+const READ_TRIES: u64 = 8
+
+pub fn new(strategy: Strategy) -> State {
+    State(
+        strategy,
+        total: 0,
+        known: None,
+        busy: false,
+        adding: list.new(),
+        reading: map.new(),
+        next: 0,
+    )
+}
+
+fn ask(mut n: Node, take op: maelstrom.kv.Op, take note: Note) {
+    maelstrom.node.call(mut n, maelstrom.kv.SEQUENTIAL, Kv(take op), KV_TIMEOUT_MS, take note)
+}
+
+fn number(text: String) -> i64 {
+    let parsed: Result[i64, ParseError] = int.parse(text)
+    result.unwrap_or(parsed, 0)
+}
+
+fn missing(a: Answer) -> bool {
+    match a {
+        Error(Refused(code, _)) => code == maelstrom.node.KEY_DOES_NOT_EXIST,
+        _ => false,
+    }
+}
+
+fn subtotal(n: Node, i: u64) -> String {
+    "counter/\(maelstrom.node.cluster(n)[i])"
+}
+
+fn mine(n: Node) -> String {
+    subtotal(n, maelstrom.node.index(n))
+}
+
+fn shared(mut n: Node, take note: Note, answer: Answer) {
+    match take note {
+        Fetch(take request, delta) => {
+            let from = match answer {
+                Ok(Value(text)) => number(text),
+                _ if missing(answer) => 0i64,
+                _ => {
+                    ask(mut n, Read("total"), Fetch(take request, delta))
+                    return
+                },
+            }
+            ask(
+                mut n,
+                Swap("total", "\(from)", "\(from + delta)", true),
+                Apply(take request, delta, from),
+            )
+        },
+        Apply(take request, delta, _) => {
+            if let Ok(_) = answer {
+                maelstrom.node.reply(mut n, request, AddOk)
+            } else {
+                ask(mut n, Read("total"), Fetch(take request, delta))
+            }
+        },
+        Glance(take request) => match answer {
+            Ok(Value(text)) => maelstrom.node.reply(mut n, request, ReadOk(number(text))),
+            _ if missing(answer) => maelstrom.node.reply(mut n, request, ReadOk(0)),
+            _ => ask(mut n, Read("total"), Glance(take request)),
+        },
+        _ => (),
+    }
+}
+
+fn learn_stored(mut n: Node) {
+    let key = mine(n)
+    ask(mut n, Read(take key), Learn)
+}
+
+/// Records what is stored and confirms every addition it includes.
+fn learn(mut s: State, mut n: Node, stored: i64) {
+    if !option.is_some(s.known) {
+        // The subtotal an earlier process of this node left behind.
+        s.total += stored
+        for i in 0 .. list.len(s.adding) {
+            s.adding[i].target += stored
+        }
+    }
+    s.known = Some(stored)
+    let waiting = replace(mut s.adding, list.new())
+    for take a in take waiting {
+        if a.target <= stored {
+            maelstrom.node.reply(mut n, a.request, AddOk)
+        } else {
+            list.push(mut s.adding, take a)
+        }
+    }
+}
+
+/// Stores the subtotal unless a request about it is already out.
+fn store(mut s: State, mut n: Node) {
+    if s.busy {
+        return
+    }
+    let Some(known) = s.known else {
+        s.busy = true
+        learn_stored(mut n)
+        return
+    }
+    if known != s.total {
+        s.busy = true
+        let key = mine(n)
+        ask(mut n, Swap(take key, "\(known)", "\(s.total)", true), Store(s.total))
+    }
+}
+
+fn begin_read(mut s: State, mut n: Node, take r: Reading) {
+    if r.tries == READ_TRIES {
+        maelstrom.node.refuse(
+            mut n,
+            r.request,
+            maelstrom.node.TEMPORARILY_UNAVAILABLE,
+            "seq-kv is silent",
+        )
+        return
+    }
+    let id = s.next
+    s.next += 1
+    map.insert(mut s.reading, id, take r)
+    let me = clone(maelstrom.node.id(n))
+    let value = "\"\(maelstrom.node.now_ms(n))-\(id)\""
+    // A write of a new value runs on the latest state, and this node's later
+    // reads cannot see anything older.
+    ask(mut n, Write("sync/\(me)", take value), Sync(id))
+}
+
+fn restart_read(mut s: State, mut n: Node, id: u64) {
+    if let Some(take r) = map.remove(mut s.reading, id) {
+        let again = Reading(request: clone(r.request), sum: 0, left: 0, tries: r.tries + 1)
+        begin_read(mut s, mut n, take again)
+    }
+}
+
+fn owned(mut s: State, mut n: Node, note: Note, answer: Answer) {
+    match note {
+        Learn => {
+            s.busy = false
+            match answer {
+                Ok(Value(text)) => learn(mut s, mut n, number(text)),
+                _ if missing(answer) => learn(mut s, mut n, option.unwrap_or(s.known, 0)),
+                _ => {
+                    s.busy = true
+                    learn_stored(mut n)
+                    return
+                },
+            }
+            store(mut s, mut n)
+        },
+        Store(target) => {
+            if let Ok(_) = answer {
+                s.busy = false
+                learn(mut s, mut n, target)
+                store(mut s, mut n)
+            } else {
+                // Either the swap ran and its reply was lost, or an earlier one did.
+                learn_stored(mut n)
+            }
+        },
+        Sync(id) => {
+            if let Ok(_) = answer {
+                let nodes = list.len(maelstrom.node.cluster(n))
+                let _ = map.update(
+                    mut s.reading,
+                    id,
+                    fn(mut r) {
+                        r.left = nodes
+                    },
+                )
+                for i in 0 .. nodes {
+                    let key = subtotal(n, i)
+                    ask(mut n, Read(take key), Part(id, i))
+                }
+            } else {
+                restart_read(mut s, mut n, id)
+            }
+        },
+        Part(id, _) => {
+            let part = match answer {
+                Ok(Value(text)) => number(text),
+                _ if missing(answer) => 0i64,
+                _ => {
+                    restart_read(mut s, mut n, id)
+                    return
+                },
+            }
+            let Some(take r) = map.remove(mut s.reading, id) else {
+                return
+            }
+            let sum = r.sum + part
+            if r.left == 1 {
+                maelstrom.node.reply(mut n, r.request, ReadOk(sum))
+            } else {
+                let rest = Reading(request: clone(r.request), sum, left: r.left - 1, tries: r.tries)
+                map.insert(mut s.reading, id, take rest)
+            }
+        },
+        _ => (),
+    }
+}
+
+fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
+    match take e {
+        Started => {
+            if let Owned = s.strategy {
+                store(mut s, mut n)
+            }
+        },
+        Asked(take request, Add(delta)) => match s.strategy {
+            Shared => ask(mut n, Read("total"), Fetch(take request, delta)),
+            Owned => {
+                s.total += delta
+                if s.known == Some(s.total) {
+                    maelstrom.node.reply(mut n, request, AddOk)
+                    return
+                }
+                list.push(mut s.adding, Adding(request: take request, target: s.total))
+                store(mut s, mut n)
+            },
+        },
+        Asked(take request, Read) => match s.strategy {
+            Shared => ask(mut n, Read("total"), Glance(take request)),
+            Owned => begin_read(
+                mut s,
+                mut n,
+                Reading(request: take request, sum: 0, left: 0, tries: 0),
+            ),
+        },
+        Answered(take note, KvOk(take reply)) => finish(mut s, mut n, take note, Ok(take reply)),
+        Failed(take note, take failure) => finish(mut s, mut n, take note, Error(take failure)),
+        _ => (),
+    }
+}
+
+fn finish(mut s: State, mut n: Node, take note: Note, take answer: Answer) {
+    match s.strategy {
+        Shared => shared(mut n, take note, answer),
+        Owned => owned(mut s, mut n, note, answer),
+    }
+}
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    match body {
+        Kv(op) => maelstrom.kv.encode(op, mut b),
+        AddOk => std.json.builder_field_str(mut b, "type", "add_ok"),
+        ReadOk(value) => {
+            std.json.builder_field_str(mut b, "type", "read_ok")
+            std.json.builder_field_i64(mut b, "value", value)
+        },
+        Add(_) | Read | KvOk(_) => fail("counter: only clients and services send this"),
+    }
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    if kind == "add" {
+        Ok(Add(std.json.i64_field(body, "delta") ?=> Field))
+    } else if kind == "read" {
+        Ok(Read)
+    } else {
+        Ok(KvOk(maelstrom.kv.decode(kind, body)?))
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, Body, Note] {
+    maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
+}

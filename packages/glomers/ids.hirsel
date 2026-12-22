@@ -1,0 +1,41 @@
+pub type Body = Generate | GenerateOk(String)
+
+/// `incarnation` must differ each time a process with the same node ID starts.
+pub type State: send {
+    incarnation: String,
+    next: u64
+}
+
+pub fn new(take incarnation: String) -> State {
+    State(incarnation: take incarnation, next: 0)
+}
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    match body {
+        Generate => std.json.builder_field_str(mut b, "type", "generate"),
+        GenerateOk(id) => {
+            std.json.builder_field_str(mut b, "type", "generate_ok")
+            std.json.builder_field_str(mut b, "id", id)
+        },
+    }
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    if kind == "generate" {
+        Ok(Generate)
+    } else {
+        Error(Unsupported)
+    }
+}
+
+fn on(mut s: State, mut n: maelstrom.node.Node[Body, ()], take e: maelstrom.node.Event[Body, ()]) {
+    if let Asked(request, Generate) = e {
+        let id = "\(maelstrom.node.id(n))-\(s.incarnation)-\(s.next)"
+        s.next += 1
+        maelstrom.node.reply(mut n, request, GenerateOk(take id))
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, Body, ()] {
+    maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
+}

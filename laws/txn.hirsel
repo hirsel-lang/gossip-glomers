@@ -1,0 +1,210 @@
+type Cluster = maelstrom_sim.cluster.Cluster[glomers.txn.State, glomers.txn.Body, glomers.txn.Note]
+
+fn start(take config: maelstrom_sim.cluster.Config, strategy: glomers.txn.Strategy) -> Cluster {
+    maelstrom_sim.cluster.new(
+        take config,
+        glomers.txn.program(),
+        fn(_) {
+            glomers.txn.new(strategy)
+        },
+    )
+}
+
+/// Checks read committed on writes whose values are all different: nobody reads
+/// a value its transaction replaced, reads see the transaction's own writes,
+/// and no two transactions, directly or through others, read from each other.
+fn judge(ops: List[maelstrom_sim.cluster.Operation]) -> List[String] {
+    let mut problems: List[String] = list.new()
+    let mut writer: Map[(i64, i64), (u64, bool)] = map.new()
+    let mut done: List[List[client.Access]] = list.new()
+    for i in 0 .. list.len(ops) {
+        match ops[i].answer {
+            Some((at, body)) if at == ops[i].asked_ms => list.push(mut done, client.accesses(body)),
+            _ => {
+                list.push(mut problems, "transaction \(i) waited: \(ops[i].body)")
+                list.push(mut done, list.new())
+            },
+        }
+        for j in 0 .. list.len(done[i]) {
+            let a = done[i][j]
+            if a.writes {
+                let mut last = true
+                for k in j + 1 .. list.len(done[i]) {
+                    last = last && !(done[i][k].writes && done[i][k].key == a.key)
+                }
+                map.insert(mut writer, (a.key, option.unwrap(a.value)), (i, last))
+            }
+        }
+    }
+    let mut reads_from: List[List[u64]] = list.new()
+    for i in 0 .. list.len(done) {
+        list.push(mut reads_from, list.new())
+        let mut own: Map[i64, i64] = map.new()
+        for a in done[i] {
+            if a.writes {
+                map.insert(mut own, a.key, option.unwrap(a.value))
+                continue
+            }
+            if let Some(mine) = map.get(own, a.key) {
+                if a.value != Some(mine) {
+                    list.push(mut problems, "transaction \(i) missed its own write to \(a.key)")
+                }
+                continue
+            }
+            let Some(value) = a.value else {
+                continue
+            }
+            match map.get(writer, (a.key, value)) {
+                Some((from, last)) => {
+                    if !last {
+                        list.push(
+                            mut problems, "transaction \(i) read \(value) at \(a.key), which \(from) replaced",
+                        )
+                    }
+                    list.push(mut reads_from[i], from)
+                },
+                None => list.push(mut problems, "transaction \(i) read \(value), never written"),
+            }
+        }
+    }
+    for i in 0 .. list.len(done) {
+        if reaches(reads_from, i) {
+            list.push(mut problems, "transaction \(i) reads from itself through others")
+        }
+    }
+    problems
+}
+
+fn reaches(edges: List[List[u64]], start: u64) -> bool {
+    let mut seen: Map[u64, ()] = map.new()
+    let mut todo: List[u64] = clone(edges[start])
+    while let Some(i) = list.pop(mut todo) {
+        if i == start {
+            return true
+        }
+        if option.is_none(map.get(seen, i)) {
+            map.insert(mut seen, i, ())
+            for next in edges[i] {
+                list.push(mut todo, next)
+            }
+        }
+    }
+    false
+}
+
+/// The value each node holds for each key.
+fn finals(mut c: Cluster, keys: String) -> List[List[client.Access]] {
+    let first = list.len(maelstrom_sim.cluster.operations(c))
+    let nodes = maelstrom_sim.cluster.node_count(c)
+    for i in 0 .. nodes {
+        maelstrom_sim.cluster.apply(mut c, Ask(9, i, clone(keys)))
+    }
+    let now = maelstrom_sim.cluster.now_ms(c)
+    maelstrom_sim.cluster.apply(mut c, RunTo(now))
+    let mut out: List[List[client.Access]] = list.new()
+    for i in 0 .. nodes {
+        match maelstrom_sim.cluster.operations(c)[first + i].answer {
+            Some((_, body)) => list.push(mut out, client.accesses(body)),
+            None => fail("node \(i) did not answer a read"),
+        }
+    }
+    out
+}
+
+fn intermediate(strategy: glomers.txn.Strategy) -> List[String] {
+    let mut c = start(client.config(1, 2), strategy)
+    maelstrom_sim.cluster.apply(
+        mut c,
+        Ask(0, 0, "{\"type\":\"txn\",\"txn\":[[\"w\",1,10],[\"w\",1,11]]}"),
+    )
+    for _ in 0u64 .. 40 {
+        maelstrom_sim.cluster.apply(mut c, Ask(1, 1, "{\"type\":\"txn\",\"txn\":[[\"r\",1,null]]}"))
+        let until = maelstrom_sim.cluster.now_ms(c) + 3
+        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+    }
+    judge(maelstrom_sim.cluster.operations(c))
+}
+
+@test
+fn another_node_reads_a_replaced_write_unless_only_final_writes_travel() -> Result[(), ()] {
+    assert(!list.is_empty(intermediate(EachWrite)))
+    assert(list.is_empty(intermediate(FinalWrites)))
+    Ok(())
+}
+
+/// Two transactions write the same two keys at once in opposite orders. One of
+/// them must win both keys, on both nodes.
+@test
+fn one_of_two_opposed_transactions_wins_every_key() -> Result[(), ()] {
+    for strategy in ([EachWrite, FinalWrites] : List[glomers.txn.Strategy]) {
+        let mut c = start(client.config(1, 2), strategy)
+        maelstrom_sim.cluster.apply(
+            mut c,
+            Ask(0, 0, "{\"type\":\"txn\",\"txn\":[[\"w\",1,7],[\"w\",2,7]]}"),
+        )
+        maelstrom_sim.cluster.apply(
+            mut c,
+            Ask(1, 1, "{\"type\":\"txn\",\"txn\":[[\"w\",2,8],[\"w\",1,8]]}"),
+        )
+        maelstrom_sim.cluster.apply(mut c, RunTo(5000))
+        let held = finals(mut c, "{\"type\":\"txn\",\"txn\":[[\"r\",1,null],[\"r\",2,null]]}")
+        assert(option.is_some(held[0][0].value))
+        assert(held[0][0].value == held[0][1].value)
+        assert(held[0] == held[1])
+    }
+    Ok(())
+}
+
+/// Random transactions at three nodes through a storm. All must answer at once,
+/// and all nodes must agree at the end.
+pub fn campaign(seed: u64, strategy: glomers.txn.Strategy) -> client.Report {
+    let mut c = start(client.storm(seed, 3), strategy)
+    let mut plan = client.choices(seed)
+    let mut value = 0u64
+    for _ in 0u64 .. 100 {
+        let node = std.sim.world.pick(mut plan, 3)
+        let mut body = "{\"type\":\"txn\",\"txn\":["
+        let count = 1 + std.sim.world.pick(mut plan, 4)
+        for j in 0 .. count {
+            string.push(
+                mut body,
+                if j > 0 {
+                    ","
+                } else {
+                    ""
+                },
+            )
+            let key = std.sim.world.pick(mut plan, 5)
+            if std.sim.world.pick(mut plan, 2) == 0 {
+                string.push(mut body, "[\"r\",\(key),null]")
+            } else {
+                value += 1
+                string.push(mut body, "[\"w\",\(key),\(value)]")
+            }
+        }
+        string.push(mut body, "]}")
+        maelstrom_sim.cluster.apply(mut c, Ask(node, node, body))
+        let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 80)
+        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+    }
+    let mut problems = judge(maelstrom_sim.cluster.operations(c))
+    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 30000))
+    let held = finals(
+        mut c,
+        "{\"type\":\"txn\",\"txn\":[[\"r\",0,null],[\"r\",1,null],[\"r\",2,null],[\"r\",3,null],[\"r\",4,null]]}",
+    )
+    for i in 1u64 .. 3 {
+        if held[i] != held[0] {
+            list.push(mut problems, "nodes 0 and \(i) disagree after the network healed")
+        }
+    }
+    client.Report(problems: take problems, history: clone(maelstrom_sim.cluster.history(c)))
+}
+
+@test
+fn final_writes_give_read_committed_through_storms() -> Result[(), ()] {
+    for seed in 0u64 .. 24 {
+        client.accept("txn", seed, campaign(seed, FinalWrites))
+    }
+    Ok(())
+}

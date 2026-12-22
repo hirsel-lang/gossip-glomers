@@ -1,0 +1,39 @@
+type Cluster = maelstrom_sim.cluster.Cluster[glomers.ids.State, glomers.ids.Body, ()]
+
+/// Every ID the nodes hand out between one start and the next.
+fn ids(incarnation: String) -> List[String] {
+    let mut c: Cluster = maelstrom_sim.cluster.new(
+        client.config(1, 3),
+        glomers.ids.program(),
+        fn(_) {
+            glomers.ids.new(clone(incarnation))
+        },
+    )
+    for i in 0u64 .. 60 {
+        let _ = maelstrom_sim.cluster.ask(mut c, i % 4, i % 3, "{\"type\":\"generate\"}")
+    }
+    maelstrom_sim.cluster.apply(mut c, RunTo(0))
+    let mut out: List[String] = list.new()
+    for op in maelstrom_sim.cluster.operations(c) {
+        list.push(mut out, option.unwrap(client.reply_text(op, "id")))
+    }
+    out
+}
+
+fn distinct(first: List[String], second: List[String]) -> u64 {
+    let mut seen: Map[String, ()] = map.new()
+    for id in first {
+        map.insert(mut seen, clone(id), ())
+    }
+    for id in second {
+        map.insert(mut seen, clone(id), ())
+    }
+    map.len(seen)
+}
+
+@test
+fn a_restarted_node_repeats_ids_unless_its_start_is_marked() -> Result[(), ()] {
+    assert(distinct(ids("a"), ids("a")) < 120)
+    assert(distinct(ids("a"), ids("b")) == 120)
+    Ok(())
+}

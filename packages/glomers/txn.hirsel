@@ -1,0 +1,300 @@
+/// What a node tells the others. `EachWrite` sends every write by itself as it
+/// runs. `FinalWrites` sends the last write of each key, all in one message, so
+/// no other node can read a value its transaction replaced.
+pub type Strategy: plain + key + send = EachWrite | FinalWrites
+
+pub type Op: plain + key + send = Read(i64, Option[i64]) | Write(i64, i64)
+
+/// Orders writes: a logical clock, then the node, then the position inside the
+/// transaction. All writes of one transaction share the first two, so two
+/// transactions are ordered the same way on every key.
+pub type Version: plain + key + send {
+    clock: u64,
+    node: u64,
+    step: u64
+}
+
+pub type Change: plain + key + send {
+    key: i64,
+    value: i64,
+    version: Version
+}
+
+pub type Body = Txn(List[Op]) | TxnOk(List[Op]) | Replicate(List[Change]) | ReplicateOk
+
+pub type Note: key + send = Sent(u64)
+
+type Peer: send {
+    id: String,
+    /// Messages this peer has not confirmed, oldest first.
+    owed: List[List[Change]],
+    /// How many of them the outstanding message carries.
+    sending: u64
+}
+
+pub type State: send {
+    strategy: Strategy,
+    clock: u64,
+    store: Map[i64, Change],
+    peers: List[Peer]
+}
+
+type Node = maelstrom.node.Node[Body, Note]
+
+const RETRY_MS: u64 = 500
+
+/// The most transactions one message carries.
+const BATCH: u64 = 256
+
+pub fn new(strategy: Strategy) -> State {
+    State(strategy, clock: 0, store: map.new(), peers: list.new())
+}
+
+/// Whether `a` replaces `b`.
+pub fn newer(a: Version, b: Version) -> bool {
+    if a.clock != b.clock {
+        a.clock > b.clock
+    } else if a.node != b.node {
+        a.node > b.node
+    } else {
+        a.step > b.step
+    }
+}
+
+fn install(mut s: State, c: Change) {
+    s.clock = order.max(s.clock, c.version.clock)
+    match map.get(s.store, c.key) {
+        Some(old) if !newer(c.version, old.version) => (),
+        _ => {
+            let _ = map.insert(mut s.store, c.key, c)
+        },
+    }
+}
+
+/// Runs a transaction without giving way to anything else and returns its
+/// results with the writes the other nodes need.
+fn run(mut s: State, node: u64, ops: List[Op]) -> (List[Op], List[Change]) {
+    s.clock += 1
+    let clock = s.clock
+    let mut results: List[Op] = list.new()
+    let mut changes: List[Change] = list.new()
+    for i in 0 .. list.len(ops) {
+        match ops[i] {
+            Read(key, _) => {
+                let found: Option[i64] = match map.get(s.store, key) {
+                    Some(c) => Some(c.value),
+                    None => None,
+                }
+                list.push(mut results, Read(key, found))
+            },
+            Write(key, value) => {
+                let c = Change(key, value, version: Version(clock, node, step: i))
+                install(mut s, c)
+                list.push(mut changes, c)
+                list.push(mut results, Write(key, value))
+            },
+        }
+    }
+    (take results, take changes)
+}
+
+fn final_writes(changes: List[Change]) -> List[Change] {
+    let mut out: List[Change] = list.new()
+    for i in 0 .. list.len(changes) {
+        let mut last = true
+        for j in i + 1 .. list.len(changes) {
+            last = last && changes[j].key != changes[i].key
+        }
+        if last {
+            list.push(mut out, changes[i])
+        }
+    }
+    out
+}
+
+fn owe(mut s: State, changes: List[Change]) {
+    if list.is_empty(changes) {
+        return
+    }
+    for i in 0 .. list.len(s.peers) {
+        list.push(mut s.peers[i].owed, clone(changes))
+    }
+}
+
+/// Sends what `peer` is owed unless a message to it is already out.
+fn send(mut s: State, mut n: Node, peer: u64) {
+    if s.peers[peer].sending > 0 || list.is_empty(s.peers[peer].owed) {
+        return
+    }
+    let count = match s.strategy {
+        EachWrite => 1u64,
+        FinalWrites => order.min(BATCH, list.len(s.peers[peer].owed)),
+    }
+    s.peers[peer].sending = count
+    let mut changes: List[Change] = list.new()
+    for i in 0 .. count {
+        for c in s.peers[peer].owed[i] {
+            list.push(mut changes, c)
+        }
+    }
+    let to = clone(s.peers[peer].id)
+    maelstrom.node.call(mut n, to, Replicate(take changes), RETRY_MS, Sent(peer))
+}
+
+fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
+    match e {
+        Started => for id in maelstrom.node.cluster(n) {
+            if id != maelstrom.node.id(n) {
+                list.push(mut s.peers, Peer(id: clone(id), owed: list.new(), sending: 0))
+            }
+        },
+        Asked(request, Txn(ops)) => {
+            let (take results, take changes) = run(mut s, maelstrom.node.index(n), ops)
+            match s.strategy {
+                EachWrite => for c in changes {
+                    let mut one: List[Change] = list.new()
+                    list.push(mut one, c)
+                    owe(mut s, one)
+                },
+                FinalWrites => owe(mut s, final_writes(changes)),
+            }
+            // The client never waits for another node.
+            maelstrom.node.reply(mut n, request, TxnOk(take results))
+            for i in 0 .. list.len(s.peers) {
+                send(mut s, mut n, i)
+            }
+        },
+        Asked(request, Replicate(changes)) => {
+            for c in changes {
+                install(mut s, c)
+            }
+            maelstrom.node.reply(mut n, request, ReplicateOk)
+        },
+        Answered(Sent(peer), _) => {
+            let rest = replace(mut s.peers[peer].owed, list.new())
+            let done = s.peers[peer].sending
+            let mut i = 0u64
+            for take changes in take rest {
+                if i >= done {
+                    list.push(mut s.peers[peer].owed, take changes)
+                }
+                i += 1
+            }
+            s.peers[peer].sending = 0
+            send(mut s, mut n, peer)
+        },
+        Failed(Sent(peer), _) => {
+            s.peers[peer].sending = 0
+            send(mut s, mut n, peer)
+        },
+        _ => (),
+    }
+}
+
+fn malformed() -> maelstrom.node.Problem {
+    Field(UnexpectedKind)
+}
+
+fn decode_op(x: std.json.Json) -> Option[Op] {
+    let name = std.json.as_text(std.json.array_get(x, 0)?)?
+    let key = std.json.as_i64(std.json.array_get(x, 1)?)?
+    if name == "r" {
+        Some(Read(key, None))
+    } else if name == "w" {
+        Some(Write(key, std.json.as_i64(std.json.array_get(x, 2)?)?))
+    } else {
+        None
+    }
+}
+
+fn number(x: std.json.Json, i: u64) -> Option[u64] {
+    std.json.as_u64(std.json.array_get(x, i)?)
+}
+
+/// Reads `[key, value, clock, node, step]`.
+fn decode_change(x: std.json.Json) -> Option[Change] {
+    let version = Version(clock: number(x, 2)?, node: number(x, 3)?, step: number(x, 4)?)
+    let key = std.json.as_i64(std.json.array_get(x, 0)?)?
+    Some(Change(key, value: std.json.as_i64(std.json.array_get(x, 1)?)?, version))
+}
+
+fn items[T](
+    body: std.json.Json,
+    key: String,
+    f: fn(std.json.Json) -> Option[T],
+) -> Result[List[T], maelstrom.node.Problem] {
+    let xs = std.json.array_field(body, key) ?=> Field
+    let mut out: List[T] = list.new()
+    for i in 0 .. option.unwrap(std.json.array_len(xs)) {
+        let Some(take x) = f(option.unwrap(std.json.array_get(xs, i))) else {
+            return Error(malformed())
+        }
+        list.push(mut out, take x)
+    }
+    Ok(take out)
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    if kind == "txn" {
+        Ok(Txn(items(body, "txn", decode_op)?))
+    } else if kind == "replicate" {
+        Ok(Replicate(items(body, "changes", decode_change)?))
+    } else if kind == "replicate_ok" {
+        Ok(ReplicateOk)
+    } else {
+        Error(Unsupported)
+    }
+}
+
+fn encode_op(mut b: std.json.Builder, op: Op) {
+    std.json.begin_array(mut b)
+    match op {
+        Read(key, value) => {
+            std.json.builder_string(mut b, "r")
+            std.json.builder_i64(mut b, key)
+            match value {
+                Some(x) => std.json.builder_i64(mut b, x),
+                None => std.json.builder_null(mut b),
+            }
+        },
+        Write(key, value) => {
+            std.json.builder_string(mut b, "w")
+            std.json.builder_i64(mut b, key)
+            std.json.builder_i64(mut b, value)
+        },
+    }
+    std.json.end_array(mut b)
+}
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    match body {
+        TxnOk(ops) => {
+            std.json.builder_field_str(mut b, "type", "txn_ok")
+            std.json.builder_field_array(mut b, "txn")
+            for op in ops {
+                encode_op(mut b, op)
+            }
+            std.json.end_array(mut b)
+        },
+        Replicate(changes) => {
+            std.json.builder_field_str(mut b, "type", "replicate")
+            std.json.builder_field_array(mut b, "changes")
+            for c in changes {
+                std.json.begin_array(mut b)
+                std.json.builder_i64(mut b, c.key)
+                std.json.builder_i64(mut b, c.value)
+                std.json.builder_u64(mut b, c.version.clock)
+                std.json.builder_u64(mut b, c.version.node)
+                std.json.builder_u64(mut b, c.version.step)
+                std.json.end_array(mut b)
+            }
+            std.json.end_array(mut b)
+        },
+        ReplicateOk => std.json.builder_field_str(mut b, "type", "replicate_ok"),
+        Txn(_) => fail("txn: only clients send this"),
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, Body, Note] {
+    maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
+}

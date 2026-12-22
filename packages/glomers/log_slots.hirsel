@@ -1,0 +1,359 @@
+/// A log any node may append to. Each offset is its own `lin-kv` key, created
+/// at most once, so offsets have no gaps and an entry never changes.
+pub type State: send {
+    /// Marks this process's entries, so it can recognise one whose reply was lost.
+    incarnation: String,
+    serial: u64,
+    logs: Map[String, Log],
+    jobs: Map[u64, Job],
+    next_job: u64
+}
+
+type Append: key + send {
+    request: maelstrom.node.Request,
+    message: i64,
+    /// The exact text to store.
+    entry: String
+}
+
+/// `entries` is the prefix of the log this node has seen.
+type Log: send {
+    entries: List[i64],
+    queue: List[Append],
+    busy: bool
+}
+
+type Want: send = Polling(log.Offsets) | Committing | Listing(log.Offsets)
+
+/// A client request that needs several answers from `lin-kv`.
+type Job: send {
+    request: maelstrom.node.Request,
+    want: Want,
+    left: u64
+}
+
+pub type Note: key + send =
+    Create(String, u64)
+    | Occupied(String, u64)
+    | Look(u64, String, u64, u64)
+    | Before(u64, String, u64)
+    | Raise(u64, String, u64)
+    | Recall(u64, String)
+
+type Node = maelstrom.node.Node[log.Body, Note]
+
+type Answer = Result[maelstrom.kv.Reply, maelstrom.node.Failure]
+
+const KV_TIMEOUT_MS: u64 = 1000
+
+pub fn new(take incarnation: String) -> State {
+    State(incarnation: take incarnation, serial: 0, logs: map.new(), jobs: map.new(), next_job: 0)
+}
+
+fn ask(mut n: Node, take op: maelstrom.kv.Op, take note: Note) {
+    maelstrom.node.call(mut n, maelstrom.kv.LINEARIZABLE, Kv(take op), KV_TIMEOUT_MS, take note)
+}
+
+fn slot(key: String, offset: u64) -> String {
+    "log/\(key)/\(offset)"
+}
+
+fn commit(key: String) -> String {
+    "commit/\(key)"
+}
+
+fn refused(a: Answer, code: u64) -> bool {
+    match a {
+        Error(Refused(c, _)) => c == code,
+        _ => false,
+    }
+}
+
+/// The message inside a stored `[writer, message]`.
+fn message(entry: String) -> i64 {
+    region r {
+        let Ok(doc) = std.json.parse(r, entry) else {
+            fail("log: a stored entry is not JSON: \(entry)")
+        }
+        let Some(item) = std.json.array_get(doc, 1) else {
+            fail("log: a stored entry is incomplete: \(entry)")
+        }
+        option.unwrap(std.json.as_i64(item))
+    }
+}
+
+fn with_log[R](mut s: State, key: String, f: scoped fn(mut Log) -> R) -> R {
+    let empty = Log(entries: list.new(), queue: list.new(), busy: false)
+    map.update_or_insert(mut s.logs, clone(key), take empty, f)
+}
+
+/// Keeps an entry read from its slot, unless it is already known.
+fn keep(mut s: State, key: String, offset: u64, message: i64) {
+    with_log(
+        mut s,
+        key,
+        fn(mut l) {
+            if offset == list.len(l.entries) {
+                list.push(mut l.entries, message)
+            }
+        },
+    )
+}
+
+/// Tries to create the first unknown slot from the oldest waiting append.
+fn append(mut s: State, mut n: Node, key: String) {
+    let next = with_log(
+        mut s,
+        key,
+        fn(mut l) -> Option[(u64, String)] {
+            if l.busy || list.is_empty(l.queue) {
+                return None
+            }
+            l.busy = true
+            Some((list.len(l.entries), clone(l.queue[0].entry)))
+        },
+    )
+    if let Some((offset, take entry)) = next {
+        create(mut n, key, offset, take entry)
+    }
+}
+
+/// Expecting the very entry it writes makes the swap safe to repeat: it creates
+/// the slot, or finds this entry in it, or fails because another entry won.
+fn create(mut n: Node, key: String, offset: u64, take entry: String) {
+    let same = clone(entry)
+    ask(mut n, Swap(slot(key, offset), take same, take entry, true), Create(clone(key), offset))
+}
+
+fn created(mut s: State, mut n: Node, take key: String, offset: u64, answer: Answer) {
+    if let Ok(_) = answer {
+        let done = with_log(
+            mut s,
+            key,
+            fn(mut l) -> Append {
+                l.busy = false
+                let rest = replace(mut l.queue, list.new())
+                let mut first: Option[Append] = None
+                for take a in take rest {
+                    if option.is_some(first) {
+                        list.push(mut l.queue, take a)
+                    } else {
+                        first = Some(take a)
+                    }
+                }
+                option.unwrap(take first)
+            },
+        )
+        keep(mut s, key, offset, done.message)
+        maelstrom.node.reply(mut n, done.request, SendOk(offset))
+        append(mut s, mut n, key)
+    } else if refused(answer, maelstrom.node.PRECONDITION_FAILED) {
+        ask(mut n, Read(slot(key, offset)), Occupied(take key, offset))
+    } else {
+        let entry = with_log(
+            mut s,
+            key,
+            fn(mut l) -> String {
+                clone(l.queue[0].entry)
+            },
+        )
+        create(mut n, key, offset, take entry)
+    }
+}
+
+fn open(mut s: State, take request: maelstrom.node.Request, take want: Want, left: u64) -> u64 {
+    let id = s.next_job
+    s.next_job += 1
+    map.insert(mut s.jobs, id, Job(request: take request, want: take want, left))
+    id
+}
+
+fn finish(mut s: State, mut n: Node, take job: Job) {
+    let reply: log.Body = match job.want {
+        Polling(wants) => {
+            let mut found: List[log.Run] = list.new()
+            for (key, from) in wants {
+                if let Some(l) = map.get(s.logs, key) {
+                    list.push(mut found, log.run(key, l.entries, from))
+                }
+            }
+            PollOk(take found)
+        },
+        Committing => CommitOk,
+        Listing(found) => CommittedOk(clone(found)),
+    }
+    maelstrom.node.reply(mut n, job.request, take reply)
+}
+
+/// One of the answers a job waits for has arrived.
+fn arrived(mut s: State, mut n: Node, id: u64) {
+    let left = option.unwrap(map.update(
+        mut s.jobs,
+        id,
+        fn(mut job) -> u64 {
+            job.left -= 1
+            job.left
+        },
+    ))
+    if left == 0 {
+        let job = option.unwrap(map.remove(mut s.jobs, id))
+        finish(mut s, mut n, take job)
+    }
+}
+
+/// Reads the next unknown slot of `key` until `end` or the end of the log.
+fn look(mut s: State, mut n: Node, id: u64, key: String, end: u64) {
+    let offset = with_log(
+        mut s,
+        key,
+        fn(mut l) -> u64 {
+            list.len(l.entries)
+        },
+    )
+    if offset < end {
+        ask(mut n, Read(slot(key, offset)), Look(id, clone(key), offset, end))
+    } else {
+        arrived(mut s, mut n, id)
+    }
+}
+
+fn asked(mut s: State, mut n: Node, take request: maelstrom.node.Request, take body: log.Body) {
+    match take body {
+        Send(take key, message) => {
+            let serial = s.serial
+            s.serial += 1
+            let entry = "[\"\(maelstrom.node.id(n))-\(s.incarnation)-\(serial)\",\(message)]"
+            let a = Append(request: take request, message, entry: take entry)
+            with_log(
+                mut s,
+                key,
+                fn(mut l) {
+                    list.push(mut l.queue, clone(a))
+                },
+            )
+            append(mut s, mut n, key)
+        },
+        Poll(take wants) => {
+            if list.is_empty(wants) {
+                maelstrom.node.reply(mut n, request, PollOk(list.new()))
+                return
+            }
+            let id = open(mut s, take request, Polling(clone(wants)), list.len(wants))
+            for (key, from) in wants {
+                look(mut s, mut n, id, key, int.saturating_add(from, log.POLL_LIMIT))
+            }
+        },
+        Commit(take offsets) => {
+            if list.is_empty(offsets) {
+                maelstrom.node.reply(mut n, request, CommitOk)
+                return
+            }
+            let id = open(mut s, take request, Committing, list.len(offsets))
+            for (key, offset) in offsets {
+                ask(mut n, Read(commit(key)), Before(id, clone(key), offset))
+            }
+        },
+        Committed(take keys) => {
+            if list.is_empty(keys) {
+                maelstrom.node.reply(mut n, request, CommittedOk(list.new()))
+                return
+            }
+            let id = open(mut s, take request, Listing(list.new()), list.len(keys))
+            for key in keys {
+                ask(mut n, Read(commit(key)), Recall(id, clone(key)))
+            }
+        },
+        _ => (),
+    }
+}
+
+fn answered(mut s: State, mut n: Node, take note: Note, answer: Answer) {
+    let missing = refused(answer, maelstrom.node.KEY_DOES_NOT_EXIST)
+    match take note {
+        Create(take key, offset) => created(mut s, mut n, take key, offset, answer),
+        Occupied(take key, offset) => {
+            if let Ok(Value(entry)) = answer {
+                keep(mut s, key, offset, message(entry))
+                with_log(
+                    mut s,
+                    key,
+                    fn(mut l) {
+                        l.busy = false
+                    },
+                )
+                append(mut s, mut n, key)
+            } else {
+                ask(mut n, Read(slot(key, offset)), Occupied(take key, offset))
+            }
+        },
+        Look(id, take key, offset, end) => {
+            if let Ok(Value(entry)) = answer {
+                keep(mut s, key, offset, message(entry))
+                look(mut s, mut n, id, key, end)
+            } else if missing {
+                arrived(mut s, mut n, id)
+            } else {
+                look(mut s, mut n, id, key, end)
+            }
+        },
+        Before(id, take key, offset) => {
+            let from = match answer {
+                Ok(Value(text)) => Some(log.parse_offset(text)),
+                _ => None,
+            }
+            if let Some(at) = from {
+                if at >= offset {
+                    arrived(mut s, mut n, id)
+                    return
+                }
+            } else if !missing {
+                ask(mut n, Read(commit(key)), Before(id, take key, offset))
+                return
+            }
+            let swap: maelstrom.kv.Op = Swap(
+                commit(key), "\(option.unwrap_or(from, 0))", "\(offset)",
+                true,
+            )
+            ask(mut n, take swap, Raise(id, take key, offset))
+        },
+        Raise(id, take key, offset) => {
+            if let Ok(_) = answer {
+                arrived(mut s, mut n, id)
+            } else {
+                ask(mut n, Read(commit(key)), Before(id, take key, offset))
+            }
+        },
+        Recall(id, take key) => {
+            if let Ok(Value(text)) = answer {
+                let at = log.parse_offset(text)
+                let _ = map.update(
+                    mut s.jobs,
+                    id,
+                    fn(mut job) {
+                        if let Listing(mut found) = job.want {
+                            list.push(mut found, (clone(key), at))
+                        }
+                    },
+                )
+                arrived(mut s, mut n, id)
+            } else if missing {
+                arrived(mut s, mut n, id)
+            } else {
+                ask(mut n, Read(commit(key)), Recall(id, take key))
+            }
+        },
+    }
+}
+
+fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[log.Body, Note]) {
+    match take e {
+        Asked(take request, take body) => asked(mut s, mut n, take request, take body),
+        Answered(take note, KvOk(take reply)) => answered(mut s, mut n, take note, Ok(take reply)),
+        Failed(take note, take failure) => answered(mut s, mut n, take note, Error(take failure)),
+        _ => (),
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, log.Body, Note] {
+    maelstrom.node.Program(codec: log.codec(), on)
+}

@@ -1,0 +1,24 @@
+/// A number no other start of this node has drawn.
+fn incarnation(r: Random) -> String {
+    let mut b: Bytes = list.with_capacity(8)
+    host.random(r, mut b)
+    let n: u64 = list.word_le(b, 0)
+    "\(n)"
+}
+
+pub fn main(
+    input: Stdin,
+    output: Stdout,
+    errors: Stderr,
+    c: Clock,
+    r: Random,
+) -> Result[(), maelstrom_stdio.Error] waits {
+    maelstrom_stdio.run(
+        input,
+        output,
+        errors,
+        c,
+        glomers.ids.program(),
+        glomers.ids.new(incarnation(r)),
+    )
+}

@@ -89,3 +89,54 @@ fn a_partition_loses_a_value_until_repair_is_on() -> Result[(), ()] {
     assert(maelstrom_sim.cluster.state(repaired, 1).retries > 0)
     Ok(())
 }
+
+/// Random broadcasts through a storm. Every node must end with every value.
+pub fn campaign(seed: u64, nodes: u64, strategy: glomers.broadcast.Config) -> client.Report {
+    let mut c: Cluster = maelstrom_sim.cluster.new(
+        client.storm(seed, nodes),
+        glomers.broadcast.program(),
+        fn(_) {
+            glomers.broadcast.new(strategy)
+        },
+    )
+    let mut plan = client.choices(seed)
+    if let Given = strategy.overlay {
+        for i in 0 .. nodes {
+            maelstrom_sim.cluster.apply(mut c, Ask(0, i, LINE))
+        }
+    }
+    for value in 0u64 .. 60 {
+        let node = std.sim.world.pick(mut plan, nodes)
+        maelstrom_sim.cluster.apply(
+            mut c,
+            Ask(node, node, "{\"type\":\"broadcast\",\"message\":\(value)}"),
+        )
+        let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 100)
+        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+    }
+    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 60000))
+    let mut problems: List[String] = list.new()
+    for (node, value) in missing(mut c) {
+        list.push(mut problems, "node \(node) lacks \(value)")
+    }
+    client.Report(problems: take problems, history: clone(maelstrom_sim.cluster.history(c)))
+}
+
+@test
+fn every_strategy_with_repair_converges_after_a_storm() -> Result[(), ()] {
+    for seed in 0u64 .. 12 {
+        client.accept("repaired", seed, campaign(seed, 5, glomers.broadcast.REPAIRED))
+        client.accept("fast", seed, campaign(seed, 25, glomers.broadcast.FAST))
+        client.accept("batched", seed, campaign(seed, 25, glomers.broadcast.BATCHED))
+    }
+    Ok(())
+}
+
+/// Rewinding and replaying a seed both rest on this.
+@test
+fn the_same_seed_replays_the_same_history() -> Result[(), ()] {
+    let first = campaign(7, 25, glomers.broadcast.BATCHED)
+    let again = campaign(7, 25, glomers.broadcast.BATCHED)
+    assert(first.history == again.history)
+    Ok(())
+}

@@ -54,3 +54,103 @@ pub fn integer(body: String, key: String) -> Option[i64] {
         result.ok(std.json.i64_field(doc, key))
     }
 }
+
+/// What one seeded run showed. An empty `problems` means every law held.
+pub type Report: send {
+    problems: List[String],
+    history: List[maelstrom_sim.cluster.Entry]
+}
+
+pub const STORM_MS: u64 = 4000
+
+/// Uneven delays, lost messages and partitions that end by `STORM_MS`.
+pub fn storm(seed: u64, nodes: u64) -> maelstrom_sim.cluster.Config {
+    let mut plan = std.sim.world.plan(seed)
+    maelstrom_sim.cluster.Config(
+        seed,
+        nodes,
+        latency_ms: 5,
+        jitter_ms: 40,
+        loss_percent: 8,
+        schedule: Some(std.sim.partition.schedule(
+            mut plan,
+            nodes,
+            200000000,
+            (STORM_MS - 400) * 1000000,
+        )),
+    )
+}
+
+/// The source of a run's client requests, separate from its faults.
+pub fn choices(seed: u64) -> std.sim.world.Plan {
+    std.sim.world.plan(seed ^ 0x5eed)
+}
+
+/// Fails with the seed and every problem unless the report is clean.
+pub fn accept(name: String, seed: u64, r: Report) {
+    if !list.is_empty(r.problems) {
+        let mut all = ""
+        for p in r.problems {
+            string.push(mut all, "\n  \(p)")
+        }
+        fail("\(name), seed \(seed):\(all)")
+    }
+}
+
+/// A text member of an operation's reply.
+pub fn reply_text(op: maelstrom_sim.cluster.Operation, key: String) -> Option[String] {
+    let (_, body) = op.answer?
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        result.ok(std.json.text_field(doc, key))
+    }
+}
+
+/// A text member of a JSON object.
+pub fn text_member(body: String, key: String) -> Option[String] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        result.ok(std.json.text_field(doc, key))
+    }
+}
+
+/// The offset a request names for `key`.
+pub fn offset_of(body: String, key: String) -> Option[u64] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        let offsets = std.json.field(doc, "offsets")?
+        result.ok(std.json.u64_field(offsets, key))
+    }
+}
+
+/// One operation of a transaction: whether it writes, its key and its value.
+pub type Access: plain + key + send {
+    writes: bool,
+    key: i64,
+    value: Option[i64]
+}
+
+/// The operations of a `txn` or `txn_ok` body.
+pub fn accesses(body: String) -> List[Access] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        let ops = option.unwrap(std.json.field(doc, "txn"))
+        let mut out: List[Access] = list.new()
+        for i in 0 .. option.unwrap(std.json.array_len(ops)) {
+            let op = option.unwrap(std.json.array_get(ops, i))
+            let name = option.unwrap(std.json.as_text(option.unwrap(std.json.array_get(op, 0))))
+            let key = option.unwrap(std.json.as_i64(option.unwrap(std.json.array_get(op, 1))))
+            let value = std.json.as_i64(option.unwrap(std.json.array_get(op, 2)))
+            list.push(mut out, Access(writes: name == "w", key, value))
+        }
+        out
+    }
+}

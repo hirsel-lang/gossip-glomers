@@ -7,6 +7,13 @@ pkg_v1.Package(
     sources: [
         ("echo.hirsel", "echo"),
         ("broadcast.hirsel", "broadcast"),
+        ("ids.hirsel", "ids"),
+        ("counter.hirsel", "counter"),
+        ("log.hirsel", "log"),
+        ("log_local.hirsel", "log_local"),
+        ("log_slots.hirsel", "log_slots"),
+        ("log_owners.hirsel", "log_owners"),
+        ("txn.hirsel", "txn"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

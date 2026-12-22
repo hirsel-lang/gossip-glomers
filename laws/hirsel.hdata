@@ -7,6 +7,10 @@ pkg_v1.Package(
         ("protocol.hirsel", "protocol"),
         ("client.hirsel", "client"),
         ("broadcast.hirsel", "broadcast"),
+        ("ids.hirsel", "ids"),
+        ("counter.hirsel", "counter"),
+        ("log.hirsel", "log"),
+        ("txn.hirsel", "txn"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

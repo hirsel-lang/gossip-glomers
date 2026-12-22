@@ -1,0 +1,577 @@
+/// A log where each key has one owner. Other nodes forward requests to it. The
+/// owner stores waiting messages together in `lin-kv` and answers polls from
+/// memory, so nothing contends, but a key is unavailable without its owner.
+pub type State: send {
+    parts: Map[String, Part],
+    jobs: Map[u64, Job],
+    next_job: u64
+}
+
+type Waiting: key + send {
+    request: maelstrom.node.Request,
+    message: i64
+}
+
+type Task: plain + key + send = Fetch(u64) | Advance(u64) | Report
+
+/// One key at its owner. `entries` holds what `lin-kv` confirmed, stored as
+/// `chunks` groups.
+type Part: send {
+    loading: bool,
+    loaded: bool,
+    chunks: u64,
+    entries: List[i64],
+    queue: List[Waiting],
+    /// The messages now being stored.
+    writing: List[Waiting],
+    committed: Option[u64],
+    stored: Option[u64],
+    saving: bool,
+    /// Work that waits for the key to load.
+    parked: List[(u64, Task)],
+    /// Jobs that wait for a committed offset to be stored.
+    savers: List[(u64, u64)]
+}
+
+/// A client request that spans several keys.
+type Job: send {
+    request: maelstrom.node.Request,
+    reply: log.Body,
+    left: u64,
+    failed: bool
+}
+
+pub type Note: key + send =
+    Relayed(maelstrom.node.Request)
+    | Shared(u64)
+    | LoadChunk(String)
+    | LoadCommit(String)
+    | StoreChunk(String)
+    | StoreCommit(String, u64)
+    | CheckCommit(String)
+
+type Node = maelstrom.node.Node[log.Body, Note]
+
+type Answer = Result[log.Body, maelstrom.node.Failure]
+
+const KV_TIMEOUT_MS: u64 = 1000
+
+const PEER_TIMEOUT_MS: u64 = 1000
+
+const CHUNK_LIMIT: u64 = 256
+
+pub fn new() -> State {
+    State(parts: map.new(), jobs: map.new(), next_job: 0)
+}
+
+fn owner(n: Node, key: String) -> u64 {
+    let mut h = 0xcbf29ce484222325u64
+    let raw = string.as_bytes(key)
+    for i in 0 .. list.len(raw) {
+        h = int.wrapping_mul(h ^ int.widen(raw[i]), 0x100000001b3)
+    }
+    h % list.len(maelstrom.node.cluster(n))
+}
+
+fn ask(mut n: Node, take op: maelstrom.kv.Op, take note: Note) {
+    maelstrom.node.call(mut n, maelstrom.kv.LINEARIZABLE, Kv(take op), KV_TIMEOUT_MS, take note)
+}
+
+fn chunk(key: String, i: u64) -> String {
+    "chunk/\(key)/\(i)"
+}
+
+fn commit(key: String) -> String {
+    "commit/\(key)"
+}
+
+fn missing(a: Answer) -> bool {
+    match a {
+        Error(Refused(code, _)) => code == maelstrom.node.KEY_DOES_NOT_EXIST,
+        _ => false,
+    }
+}
+
+fn value(a: Answer) -> Option[String] {
+    match a {
+        Ok(KvOk(Value(text))) => Some(clone(text)),
+        _ => None,
+    }
+}
+
+fn empty() -> Part {
+    Part(
+        loading: false,
+        loaded: false,
+        chunks: 0,
+        entries: list.new(),
+        queue: list.new(),
+        writing: list.new(),
+        committed: None,
+        stored: None,
+        saving: false,
+        parked: list.new(),
+        savers: list.new(),
+    )
+}
+
+fn with_part[R](mut s: State, key: String, f: scoped fn(mut Part) -> R) -> R {
+    map.update_or_insert(mut s.parts, clone(key), empty(), f)
+}
+
+/// Reads what an earlier process of this owner stored, once.
+fn load(mut s: State, mut n: Node, key: String) {
+    let start = with_part(
+        mut s,
+        key,
+        fn(mut p) -> bool {
+            let first = !p.loading && !p.loaded
+            p.loading = p.loading || first
+            first
+        },
+    )
+    if start {
+        ask(mut n, Read(chunk(key, 0)), LoadChunk(clone(key)))
+    }
+}
+
+/// Stores the waiting messages as the next chunk, one chunk at a time.
+fn store(mut s: State, mut n: Node, key: String) {
+    let start = with_part(
+        mut s,
+        key,
+        fn(mut p) -> bool {
+            if !p.loaded || !list.is_empty(p.writing) || list.is_empty(p.queue) {
+                return false
+            }
+            for take w in take replace(mut p.queue, list.new()) {
+                if list.len(p.writing) < CHUNK_LIMIT {
+                    list.push(mut p.writing, take w)
+                } else {
+                    list.push(mut p.queue, take w)
+                }
+            }
+            true
+        },
+    )
+    if start {
+        write(mut s, mut n, key)
+    }
+}
+
+/// Expecting the chunk it writes makes the swap safe to repeat.
+fn write(mut s: State, mut n: Node, key: String) {
+    let (i, take body) = with_part(
+        mut s,
+        key,
+        fn(mut p) -> (u64, String) {
+            let mut b = std.json.builder()
+            std.json.begin_array(mut b)
+            for w in p.writing {
+                std.json.builder_i64(mut b, w.message)
+            }
+            std.json.end_array(mut b)
+            (p.chunks, std.json.finish_builder(take b))
+        },
+    )
+    let same = clone(body)
+    ask(mut n, Swap(chunk(key, i), take same, take body, true), StoreChunk(clone(key)))
+}
+
+fn stored(mut s: State, mut n: Node, key: String) {
+    let replies = with_part(
+        mut s,
+        key,
+        fn(mut p) -> List[(maelstrom.node.Request, u64)] {
+            let mut out: List[(maelstrom.node.Request, u64)] = list.new()
+            for w in p.writing {
+                list.push(mut out, (clone(w.request), list.len(p.entries)))
+                list.push(mut p.entries, w.message)
+            }
+            list.clear(mut p.writing)
+            p.chunks += 1
+            out
+        },
+    )
+    for (request, offset) in replies {
+        maelstrom.node.reply(mut n, request, SendOk(offset))
+    }
+    store(mut s, mut n, key)
+}
+
+/// Stores the committed offset if it is ahead of what is stored.
+fn save(mut s: State, mut n: Node, key: String) {
+    let next = with_part(
+        mut s,
+        key,
+        fn(mut p) -> Option[(u64, u64)] {
+            if p.saving || p.committed == p.stored {
+                return None
+            }
+            p.saving = true
+            Some((option.unwrap_or(p.stored, 0), option.unwrap_or(p.committed, 0)))
+        },
+    )
+    if let Some((from, to)) = next {
+        ask(mut n, Swap(commit(key), "\(from)", "\(to)", true), StoreCommit(clone(key), to))
+    }
+}
+
+fn saved(mut s: State, mut n: Node, key: String, at: Option[u64]) {
+    let done = with_part(
+        mut s,
+        key,
+        fn(mut p) -> List[u64] {
+            p.saving = false
+            p.stored = at
+            let mut done: List[u64] = list.new()
+            for (id, offset) in replace(mut p.savers, list.new()) {
+                if option.unwrap_or(at, 0) >= offset && option.is_some(at) {
+                    list.push(mut done, id)
+                } else {
+                    list.push(mut p.savers, (id, offset))
+                }
+            }
+            done
+        },
+    )
+    for id in done {
+        arrived(mut s, mut n, id, CommitOk)
+    }
+    save(mut s, mut n, key)
+}
+
+fn open(mut s: State, take request: maelstrom.node.Request, take reply: log.Body) -> u64 {
+    let id = s.next_job
+    s.next_job += 1
+    map.insert(
+        mut s.jobs,
+        id,
+        Job(request: take request, reply: take reply, left: 1, failed: false),
+    )
+    id
+}
+
+fn expect(mut s: State, id: u64) {
+    let _ = map.update(
+        mut s.jobs,
+        id,
+        fn(mut job) {
+            job.left += 1
+        },
+    )
+}
+
+fn merge(mut into: log.Body, part: log.Body) {
+    match into {
+        PollOk(mut out) => if let PollOk(runs) = part {
+            for r in runs {
+                list.push(mut out, clone(r))
+            }
+        },
+        CommittedOk(mut out) => if let CommittedOk(offsets) = part {
+            for x in offsets {
+                list.push(mut out, clone(x))
+            }
+        },
+        _ => (),
+    }
+}
+
+fn close(mut s: State, mut n: Node, id: u64) {
+    let left = option.unwrap(map.update(
+        mut s.jobs,
+        id,
+        fn(mut job) -> u64 {
+            job.left -= 1
+            job.left
+        },
+    ))
+    if left > 0 {
+        return
+    }
+    let job = option.unwrap(map.remove(mut s.jobs, id))
+    if job.failed {
+        // Part of a commit may have been stored, so the outcome is unknown.
+        let code = match job.reply {
+            CommitOk => maelstrom.node.TIMEOUT,
+            _ => maelstrom.node.TEMPORARILY_UNAVAILABLE,
+        }
+        maelstrom.node.refuse(mut n, job.request, code, "an owner did not answer")
+    } else {
+        maelstrom.node.reply(mut n, job.request, clone(job.reply))
+    }
+}
+
+fn arrived(mut s: State, mut n: Node, id: u64, part: log.Body) {
+    let _ = map.update(
+        mut s.jobs,
+        id,
+        fn(mut job) {
+            merge(mut job.reply, part)
+        },
+    )
+    close(mut s, mut n, id)
+}
+
+/// Does one task of a job on a key this node owns.
+fn perform(mut s: State, mut n: Node, id: u64, key: String, task: Task) {
+    let part = with_part(
+        mut s,
+        key,
+        fn(mut p) -> Option[log.Body] {
+            if !p.loaded {
+                list.push(mut p.parked, (id, task))
+                return None
+            }
+            match task {
+                Fetch(from) => {
+                    let mut runs: List[log.Run] = list.new()
+                    list.push(mut runs, log.run(key, p.entries, from))
+                    Some(PollOk(take runs))
+                },
+                Report => {
+                    let mut offsets: log.Offsets = list.new()
+                    if let Some(at) = p.stored {
+                        list.push(mut offsets, (clone(key), at))
+                    }
+                    Some(CommittedOk(take offsets))
+                },
+                Advance(offset) => {
+                    if let Some(at) = p.stored {
+                        if at >= offset {
+                            return Some(CommitOk)
+                        }
+                    }
+                    p.committed = Some(order.max(offset, option.unwrap_or(p.committed, 0)))
+                    list.push(mut p.savers, (id, offset))
+                    None
+                },
+            }
+        },
+    )
+    if let Some(take body) = part {
+        arrived(mut s, mut n, id, body)
+    } else {
+        load(mut s, mut n, key)
+        if with_part(
+            mut s,
+            key,
+            fn(mut p) -> bool {
+                p.loaded
+            },
+        ) {
+            save(mut s, mut n, key)
+        }
+    }
+}
+
+fn loaded(mut s: State, mut n: Node, key: String, at: Option[u64]) {
+    let parked = with_part(
+        mut s,
+        key,
+        fn(mut p) -> List[(u64, Task)] {
+            p.loading = false
+            p.loaded = true
+            p.committed = at
+            p.stored = at
+            replace(mut p.parked, list.new())
+        },
+    )
+    for (id, task) in parked {
+        perform(mut s, mut n, id, key, task)
+    }
+    store(mut s, mut n, key)
+}
+
+/// Splits per-key tasks between this node and the other owners.
+fn split(
+    mut s: State,
+    mut n: Node,
+    take request: maelstrom.node.Request,
+    take reply: log.Body,
+    tasks: List[(String, Task)],
+) {
+    let id = open(mut s, take request, take reply)
+    let me = maelstrom.node.index(n)
+    for i in 0 .. list.len(maelstrom.node.cluster(n)) {
+        let mut offsets: log.Offsets = list.new()
+        let mut keys: List[String] = list.new()
+        let mut kind = Report
+        for (key, task) in tasks {
+            if owner(n, key) != i {
+                continue
+            }
+            if i == me {
+                expect(mut s, id)
+                perform(mut s, mut n, id, key, task)
+                continue
+            }
+            kind = task
+            match task {
+                Fetch(at) | Advance(at) => list.push(mut offsets, (clone(key), at)),
+                Report => list.push(mut keys, clone(key)),
+            }
+        }
+        if list.is_empty(offsets) && list.is_empty(keys) {
+            continue
+        }
+        let body: log.Body = match kind {
+            Fetch(_) => Poll(take offsets),
+            Advance(_) => Commit(take offsets),
+            Report => Committed(take keys),
+        }
+        expect(mut s, id)
+        let to = clone(maelstrom.node.cluster(n)[i])
+        maelstrom.node.call(mut n, to, take body, PEER_TIMEOUT_MS, Shared(id))
+    }
+    close(mut s, mut n, id)
+}
+
+fn asked(mut s: State, mut n: Node, take request: maelstrom.node.Request, take body: log.Body) {
+    let mut tasks: List[(String, Task)] = list.new()
+    match take body {
+        Send(take key, message) => {
+            let i = owner(n, key)
+            if i == maelstrom.node.index(n) {
+                let w = Waiting(request: take request, message)
+                with_part(
+                    mut s,
+                    key,
+                    fn(mut p) {
+                        list.push(mut p.queue, clone(w))
+                    },
+                )
+                load(mut s, mut n, key)
+                store(mut s, mut n, key)
+            } else {
+                let to = clone(maelstrom.node.cluster(n)[i])
+                let note = Relayed(take request)
+                maelstrom.node.call(mut n, to, Send(take key, message), PEER_TIMEOUT_MS, take note)
+            }
+        },
+        Poll(take wants) => {
+            for (key, from) in wants {
+                list.push(mut tasks, (clone(key), Fetch(from)))
+            }
+            split(mut s, mut n, take request, PollOk(list.new()), tasks)
+        },
+        Commit(take offsets) => {
+            for (key, offset) in offsets {
+                list.push(mut tasks, (clone(key), Advance(offset)))
+            }
+            split(mut s, mut n, take request, CommitOk, tasks)
+        },
+        Committed(take keys) => {
+            for key in keys {
+                list.push(mut tasks, (clone(key), Report))
+            }
+            split(mut s, mut n, take request, CommittedOk(list.new()), tasks)
+        },
+        _ => (),
+    }
+}
+
+fn load_chunk(mut s: State, mut n: Node, key: String, answer: Answer) {
+    if let Some(text) = value(answer) {
+        let next = with_part(
+            mut s,
+            key,
+            fn(mut p) -> u64 {
+                for message in log.integers(text) {
+                    list.push(mut p.entries, message)
+                }
+                p.chunks += 1
+                p.chunks
+            },
+        )
+        ask(mut n, Read(chunk(key, next)), LoadChunk(clone(key)))
+    } else if missing(answer) {
+        ask(mut n, Read(commit(key)), LoadCommit(clone(key)))
+    } else {
+        let next = with_part(
+            mut s,
+            key,
+            fn(mut p) -> u64 {
+                p.chunks
+            },
+        )
+        ask(mut n, Read(chunk(key, next)), LoadChunk(clone(key)))
+    }
+}
+
+/// The offset an answer about a committed offset holds, or `None` to ask again.
+fn offset(answer: Answer) -> Option[Option[u64]] {
+    match value(answer) {
+        Some(text) => Some(Some(log.parse_offset(text))),
+        None => if missing(answer) {
+            Some(None)
+        } else {
+            None
+        },
+    }
+}
+
+fn answered(mut s: State, mut n: Node, take note: Note, take answer: Answer) {
+    match take note {
+        Relayed(request) => match answer {
+            Ok(body) => maelstrom.node.reply(mut n, request, clone(body)),
+            Error(Refused(code, reason)) => maelstrom.node.refuse(mut n, request, code, reason),
+            Error(
+                Expired,
+            ) => maelstrom.node.refuse(
+                mut n,
+                request,
+                maelstrom.node.TIMEOUT,
+                "the owner did not answer",
+            ),
+        },
+        Shared(id) => match answer {
+            Ok(body) => arrived(mut s, mut n, id, body),
+            Error(_) => {
+                let _ = map.update(
+                    mut s.jobs,
+                    id,
+                    fn(mut job) {
+                        job.failed = true
+                    },
+                )
+                close(mut s, mut n, id)
+            },
+        },
+        LoadChunk(key) => load_chunk(mut s, mut n, key, answer),
+        LoadCommit(take key) => if let Some(at) = offset(answer) {
+            loaded(mut s, mut n, key, at)
+        } else {
+            ask(mut n, Read(commit(key)), LoadCommit(take key))
+        },
+        StoreChunk(key) => if let Ok(_) = answer {
+            stored(mut s, mut n, key)
+        } else {
+            write(mut s, mut n, key)
+        },
+        StoreCommit(take key, to) => if let Ok(_) = answer {
+            saved(mut s, mut n, key, Some(to))
+        } else {
+            ask(mut n, Read(commit(key)), CheckCommit(take key))
+        },
+        CheckCommit(take key) => if let Some(at) = offset(answer) {
+            saved(mut s, mut n, key, at)
+        } else {
+            ask(mut n, Read(commit(key)), CheckCommit(take key))
+        },
+    }
+}
+
+fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[log.Body, Note]) {
+    match take e {
+        Asked(take request, take body) => asked(mut s, mut n, take request, take body),
+        Answered(take note, take body) => answered(mut s, mut n, take note, Ok(take body)),
+        Failed(take note, take failure) => answered(mut s, mut n, take note, Error(take failure)),
+        _ => (),
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, log.Body, Note] {
+    maelstrom.node.Program(codec: log.codec(), on)
+}
