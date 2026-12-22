@@ -179,7 +179,8 @@ pub fn hidden_timeout(results: String) -> bool {
     std.string.contains(results, ":anomaly-types (), :anomalies {}")
 }
 
-/// `log` is Maelstrom's network log, or `None` for runs that are timed.
+/// `log` is Maelstrom's network log. It is `None` or empty for runs that are
+/// timed.
 pub fn check(
     s: plan.Stage,
     h: history.History,
@@ -196,7 +197,14 @@ pub fn check(
     } else if s.workload == "txn-rw-register" {
         transactions(h, std.string.contains(s.args, "read-committed"), results, mut out)
     }
-    if let Some(events) = log {
+    let events = option.unwrap_or(log, list.new())
+    if list.is_empty(events) {
+        if h.cuts > 0 {
+            say(mut out.unsure, "messages were not logged, so nothing shows what the cuts dropped")
+        } else {
+            say(mut out.notes, "messages were not logged, so replies were not checked")
+        }
+    } else {
         let answers = wire.answers(events)
         for p in answers.problems {
             say(mut out.problems, clone(p))

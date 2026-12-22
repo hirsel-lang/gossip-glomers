@@ -238,7 +238,8 @@ fn judge(d: Dir, out: Stdout, s: plan.Stage) -> bool waits {
     }
     let extra = audit.check(s, h, results, log)
     say(out, "         beyond Maelstrom: \(summary(extra))")
-    option.is_none(problem) && (s.broken || list.is_empty(extra.problems))
+    option.is_none(problem)
+        && (s.broken || list.is_empty(extra.problems) && list.is_empty(extra.unsure))
 }
 
 fn summary(f: audit.Findings) -> String {
@@ -383,8 +384,9 @@ pub fn main(
                     }
                 }
             }
-            say(out, "host \(ask(tasks, cli, c, "uname", "-srm"))\nMaelstrom 0.2.4")
+            say(out, "Maelstrom 0.2.4")
             if command == "run" {
+                say(out, "host \(ask(tasks, cli, c, "uname", "-srm"))")
                 run(cli, c, d, out, take chosen)
             } else {
                 let mut all = true
