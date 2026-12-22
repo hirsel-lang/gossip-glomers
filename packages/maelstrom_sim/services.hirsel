@@ -70,7 +70,7 @@ fn evaluate(s: Service, version: u64, op: maelstrom.kv.Op) -> Outcome {
 /// Applies `op` for `client`. `draws` chooses which past state answers.
 pub fn apply(
     mut s: Service,
-    mut draws: std.rand.Pcg,
+    mut draws: std.sim.world.Plan,
     client: String,
     op: maelstrom.kv.Op,
 ) -> Result[maelstrom.kv.Reply, (u64, String)] {
@@ -80,7 +80,7 @@ pub fn apply(
         Sequential => {
             let seen = option.unwrap_or(option.copied(map.get(s.seen, client)), 0)
             let oldest = order.max(seen, int.saturating_sub(last + 1, HISTORY))
-            oldest + std.rand.below(mut draws, last - oldest + 1)
+            oldest + std.sim.world.pick(mut draws, last - oldest + 1)
         },
     }
     let mut outcome = evaluate(s, version, op)

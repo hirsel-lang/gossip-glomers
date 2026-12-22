@@ -133,13 +133,14 @@ The node returns the payload it was sent. What matters here is the plumbing: eve
 **How it fails.** One lost message is a lost value. `replay broadcast-once 3`:
 
 ```
-741 ms  #100 c1 -> n0 {"type":"broadcast","message":15}
-741 ms  #101 n0 -> n1 {"type":"gossip","messages":[15]}
-762 ms  #103 n1 -> n2 {"type":"gossip","messages":[15]}
-786 ms  #107 n2 -> n3 {"type":"gossip","messages":[15]}
-786 ms  #107 lost: the network lost it
+0 ms  #10 c5 -> n4 {"type":"broadcast","message":0}
+0 ms  #16 n4 -> n3 {"type":"gossip","messages":[0]}
+29 ms  #18 n3 -> n2 {"type":"gossip","messages":[0]}
+63 ms  #19 n2 -> n1 {"type":"gossip","messages":[0]}
+63 ms  #19 lost: the network lost it
 ...
-PROBLEM n4 lacks 15
+PROBLEM n0 lacks 0
+PROBLEM n1 lacks 0
 ```
 
 Maelstrom rejects the same protocol in run `3c-once`.
@@ -161,15 +162,17 @@ Maelstrom rejects the same protocol in run `3c-once`.
 **How it fails.** A swap can succeed while its reply is lost. The node cannot tell, tries again and counts the addition twice. `replay counter-shared 1`:
 
 ```
-1475 ms  #295 n1 -> seq-kv {"type":"cas","key":"total","from":82,"to":88}
-1481 ms  #297 seq-kv -> n1 {"type":"cas_ok"}
-1481 ms  #297 lost: the network lost it
+4074 ms  #1003 n1 -> seq-kv {"type":"cas","key":"total","from":206,"to":211}
+4092 ms  #1008 seq-kv -> n1 {"type":"cas_ok"}
+4092 ms  #1008 lost: the network lost it
 ...
-PROBLEM node 1 reports 230, not 241
-PROBLEM node 2 reports 263, not 241
+PROBLEM node 1 reports 261, not 241
+PROBLEM node 2 reports 256, not 241
 ```
 
-Node 1 also shows the second trap. `seq-kv` is only sequentially consistent, so a read may be old.
+The run loses eight such replies. Their additions sum to 20, which is the whole excess.
+
+Node 2 also shows the second trap. `seq-kv` is only sequentially consistent, so a read may be old.
 
 **Repair.** Each node owns a subtotal that only it writes. After a lost reply it reads its own key: subtotals only grow, so the stored number says whether the swap happened. Before reading the others, a node writes to the store, which forces it to see everything stored before that write.
 
@@ -198,11 +201,10 @@ A request that gets no answer in time stays unknown. It is reported that way and
 **How it fails read committed (6c).** Another node can see a write that its own transaction replaced a moment later. `replay txn-each 2`:
 
 ```
-1026 ms  #163 c1 -> n0 {"type":"txn","txn":[["w",0,42],["w",0,43],["w",0,44],["w",2,45]]}
-2270 ms  #337 n0 -> n1 {"type":"replicate","changes":[[0,42,15,0,0]]}
-2309 ms  #341 n0 -> n2 {"type":"replicate","changes":[[0,42,15,0,0]]}
-2376 ms  #354 n2 -> c3 {"type":"txn_ok","txn":[["r",3,93],["r",0,42],...]}
-PROBLEM transaction 75 read 42 at 0, which 32 replaced
+1026 ms  #179 c1 -> n0 {"type":"txn","txn":[["w",0,42],["w",0,43],["w",0,44],["w",2,45]]}
+2608 ms  #412 n0 -> n2 {"type":"replicate","changes":[[0,42,19,0,0]]}
+2653 ms  #418 n2 -> c3 {"type":"txn_ok","txn":[["r",4,68],["r",0,42],["r",0,42],["w",3,110]]}
+PROBLEM transaction 80 read 42 at 0, which 32 replaced
 ```
 
 Maelstrom rejects the same protocol in run `6c-each`, where Elle calls it G1b.

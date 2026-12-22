@@ -79,7 +79,7 @@ pub opaque type Cluster[S, B, C] {
     names: List[String],
     sequential: services.Service,
     linearizable: services.Service,
-    draws: std.rand.Pcg,
+    draws: std.sim.world.Plan,
     now_ms: u64,
     next_packet: u64,
     flight: Map[u64, Packet],
@@ -117,7 +117,8 @@ pub fn new[S, B, C](
         list.push(mut members, Member(node: maelstrom.node.new(), state: state(i)))
         list.push(mut names, "n\(i)")
     }
-    let draws = std.rand.new(config.seed, 0)
+    // Callers may plan their faults from the same seed, so the draws differ from it.
+    let draws = std.sim.world.plan(config.seed ^ 0xde1a)
     let mut c = Cluster(
         config: take config,
         members: take members,
@@ -228,7 +229,7 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
         c.server_messages += 1
         delay = c.config.latency_ms
         if c.config.jitter_ms > 0 {
-            delay += std.rand.below(mut c.draws, c.config.jitter_ms + 1)
+            delay += std.sim.world.pick(mut c.draws, c.config.jitter_ms + 1)
         }
         let chosen = list.position(
             c.losing,
@@ -241,7 +242,8 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
             note(mut c, Lost(id, Dropped))
             return
         }
-        if c.config.loss_percent > 0 && std.rand.below(mut c.draws, 100) < c.config.loss_percent {
+        if c.config.loss_percent > 0
+            && std.sim.world.pick(mut c.draws, 100) < c.config.loss_percent {
             note(mut c, Lost(id, Unlucky))
             return
         }
@@ -295,7 +297,7 @@ fn body_of(line: String) -> Result[(String, Option[u64]), maelstrom.node.Problem
 
 fn serve(
     mut s: services.Service,
-    mut draws: std.rand.Pcg,
+    mut draws: std.sim.world.Plan,
     p: Packet,
 ) -> Result[String, maelstrom.node.Problem] {
     region r {

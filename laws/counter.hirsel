@@ -114,6 +114,7 @@ fn a_negative_addition_is_refused() -> Result[(), ()] {
             Ask(0, 0, "{\"type\":\"add\",\"delta\":\(delta)}"),
         )
     }
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(20000))
     assert(totals(mut c) == [Some(5)])
     assert(client.kind(maelstrom_sim.cluster.operations(c)[1]) == Some("error"))
     Ok(())
