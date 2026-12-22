@@ -1,0 +1,55 @@
+// The page's files: the page and its fonts from the repository, the compiled
+// app and the browser host from `dist`.
+
+fn media(name: String) -> String {
+    match std.path.extension(name) {
+        Some(e) if e == "html" => "text/html; charset=utf-8",
+        Some(e) if e == "js" => "application/javascript; charset=utf-8",
+        Some(e) if e == "json" => "application/json",
+        Some(e) if e == "svg" => "image/svg+xml",
+        Some(e) if e == "wasm" => "application/wasm",
+        Some(e) if e == "wgsl" => "text/plain; charset=utf-8",
+        Some(e) if e == "ttf" => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The file a request's path stands for. Only plain names are followed.
+pub fn place(path: String) -> Option[String] {
+    let mut out = if string.starts_with(path, "/sdk/") {
+        "dist"
+    } else if string.starts_with(path, "/web/") {
+        "dist/assets/ui_host_web"
+    } else {
+        "playground"
+    }
+    if path == "/" {
+        return Some("playground/index.html")
+    }
+    let mut at = 1u64
+    while let Some((part, next)) = std.string.next_split(path, at, "/") {
+        at = next
+        if part == "" || string.starts_with(part, ".") || string.contains(part, "%") {
+            return None
+        }
+        string.push(mut out, "/\(part)")
+    }
+    Some(take out)
+}
+
+pub fn respond(root: Dir, path: String) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let Some(take name) = place(path) else {
+        return std.http.response(404, b"", false)
+    }
+    let Ok(Stat(kind: File, size, modified_ns, ..)) = std.dir.stat(root, name) else {
+        return std.http.response(404, b"", false)
+    }
+    let kind = media(name)
+    let mut response = std.http.response_file(
+        200,
+        std.http_writer.FileSpan(root, path: take name, size, modified_ns, offset: 0, length: size),
+    )?
+    std.http.header(mut response, b"Content-Type", std.http.copy_bytes(string.as_bytes(kind)))?
+    std.http.header(mut response, b"Cache-Control", b"no-cache")?
+    Ok(take response)
+}

@@ -1,8 +1,11 @@
-// Writes the launch policy the stage runner needs. Policies hold absolute
-// paths, so this one belongs to the machine and stays out of Git.
+// Writes the launch policies the stage runner and the playground need. Policies
+// hold absolute paths, so these belong to the machine and stay out of Git.
 
 const STAGES: String =
     "1 2 3a 3b 3c 3d 3e 4 5a 5b 5c 6a 6b 6b-partition 6c 3d-partition 3e-partition 5c-partition 3c-once 5b-local 6c-each"
+
+const LIVE: String =
+    "echo unique_ids_count unique_ids broadcast_once broadcast broadcast_batched counter_shared counter log_local log_owners txn_each txn_final"
 
 fn required(e: Env, name: String) -> Result[String, String] {
     match env.get(e, name) {
@@ -38,6 +41,20 @@ fn setup(e: Env, d: Dir) -> Result[(), String] waits {
     let policy = "exec_v1.Policy(profiles: [\n    (\"java\", Profile(image: \(quoted(java)), argv0: \"java\", args: [[Lit(\"-Djava.awt.headless=true\"), Lit(\"-jar\"), Lit(\(quoted(jar))), Lit(\"test\"), Rest]], env: [(\"PATH\", Fixed(\(quoted(path)))), (\"HOME\", Fixed(\(quoted(home))))], dirs: [\(dirs)])),\n    (\"hirsel\", Profile(image: \(quoted(hirsel)), argv0: \"hirsel\", args: [[Lit(\"build\"), Lit(\"--release\"), Any, Lit(\"-o\"), Any], [Lit(\"sdk\"), Lit(\"ts\"), Lit(\"playground\"), Rest], [Lit(\"assets\"), Lit(\"export\"), Lit(\"playground\"), Rest]], env: [(\"PATH\", Fixed(\(quoted(path)))), (\"HOME\", Fixed(\(quoted(home)))), (\"HIRSEL_CACHE_DIR\", Fixed(\(quoted(cache))))], \(here))),\n    (\"git\", Profile(image: \"/usr/bin/git\", argv0: \"git\", args: [[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"status\"), Lit(\"--porcelain\"), Lit(\"--untracked-files=no\")]], env: [(\"HOME\", Fixed(\(quoted(home))))], \(here))),\n    (\"echo\", Profile(image: \"/usr/bin/bash\", argv0: \"bash\", args: [[Lit(\"-c\"), Lit(\"exec .bin/echo\")]], env: [], \(here))),\n    (\"uname\", Profile(image: \"/usr/bin/uname\", argv0: \"uname\", args: [[Lit(\"-srm\")]], env: [], \(here))),\n])\n"
     std.file.write(d, ".bin/exec.hdata", string.as_bytes(policy))
         ?=> |_| "cannot write .bin/exec.hdata"
+    let mut nodes = ""
+    at_byte = 0
+    while let Some((node, next)) = std.string.next_split(LIVE, at_byte, " ") {
+        at_byte = next
+        string.push(
+            mut nodes, "    (\(quoted(node)), Profile(image: \"/usr/bin/bash\", argv0: \"bash\", args: [[Lit(\"-c\"), Lit(\"exec .bin/\(node)\")]], env: [], \(here))),\n",
+        )
+    }
+    std.file.write(
+        d,
+        ".bin/live.hdata",
+        string.as_bytes("exec_v1.Policy(profiles: [\n\(nodes)])\n"),
+    )
+        ?=> |_| "cannot write .bin/live.hdata"
     std.file.write(d, ".bin/jar", string.as_bytes(jar)) ?=> |_| "cannot write .bin/jar"
     Ok(())
 }
@@ -45,7 +62,7 @@ fn setup(e: Env, d: Dir) -> Result[(), String] waits {
 pub fn main(e: Env, d: Dir, out: Stdout) -> Result[(), Exit] waits {
     match setup(e, d) {
         Ok(_) => {
-            let _ = stdout.write(out, "wrote .bin/exec.hdata\n")
+            let _ = stdout.write(out, "wrote .bin/exec.hdata and .bin/live.hdata\n")
             Ok(())
         },
         Error(why) => {

@@ -1,0 +1,218 @@
+// Runs a challenge's nodes as processes and joins them to its cluster.
+
+/// A line a node wrote, or the end of its output. `run` tells one process of
+/// a node from the next.
+pub type Notice: send = Line(run: u64, text: String) | Over(run: u64)
+
+type Reading[M: send]: send {
+    from: ReadHalf,
+    run: u64,
+    to: Sender[M],
+    wrap: fn(take Notice) -> M
+}
+
+type Process {
+    run: u64,
+    proc: Proc,
+    to: WriteHalf,
+    reading: Task[()]
+}
+
+pub type Run {
+    cluster: cluster.Cluster,
+    scene: live.scene.Scene,
+    lanes: List[List[Option[Process]]]
+}
+
+/// The longest line a node may write.
+const LONGEST: u64 = 65536
+
+/// Every node has a reader, and all of them count towards the hub's memory.
+const READER_BYTES: u64 = 1048576
+
+fn read_lines[M: send](take job: Reading[M]) waits {
+    let Reading(from: take input, run, to: take out, wrap) = take job
+    let mut from = take input
+    let mut raw: Bytes = list.new()
+    let mut start = 0u64
+    loop {
+        list.reserve(mut raw, 65536)
+        let Ok(got) = host.recv_bounded(mut from, mut raw, 65536, Never) else {
+            break
+        }
+        if got == 0 || list.len(raw) - start > LONGEST {
+            break
+        }
+        while let Some(end) = list.find_byte(raw, start, list.len(raw), b'\n') {
+            let text = string.lossy_utf8(list.slice(raw, start, end))
+            start = end + 1
+            if let Error(_) = channel.send(out, wrap(Line(run, text: take text))) {
+                return
+            }
+        }
+        if start > 65536 {
+            let rest = std.http.copy_bytes(list.slice(raw, start, list.len(raw)))
+            raw = take rest
+            start = 0
+        }
+    }
+    let _ = channel.send(out, wrap(Over(run)))
+}
+
+fn start[M: send](
+    cli: Exec,
+    tasks: Tasks,
+    program: String,
+    run: u64,
+    to: Sender[M],
+    wrap: fn(take Notice) -> M,
+) -> Option[Process] waits {
+    let l = Launch(
+        program: clone(program),
+        args: [string.into_bytes("-c"), string.into_bytes("exec .bin/\(program)")],
+        env: [],
+        dir: "root",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(take proc, take writer, take reader, _) = result.ok(exec.spawn(cli, l))?
+    let reading = task.spawn(
+        tasks,
+        bytes READER_BYTES,
+        Reading(from: option.unwrap(take reader), run, to: channel.sender(to), wrap),
+        read_lines,
+    )
+    Some(Process(run, proc: take proc, to: option.unwrap(take writer), reading: take reading))
+}
+
+fn stop(take p: Process) waits {
+    let Process(run: _, proc: take gone, to: take to, reading: take reading) = take p
+    let mut proc = take gone
+    let _ = std.process.kill(mut proc)
+    drop(take to)
+    drop(take proc)
+    let mut rest = take reading
+    task.cancel(mut rest)
+    let _ = task.join(take rest)
+}
+
+pub fn new(which: live.catalogue.Which, seed: u64, now_ms: u64) -> Run {
+    let c = cluster.new(which, seed, now_ms)
+    let mut lanes: List[List[Option[Process]]] = list.new()
+    for _ in cluster.spec(c).lanes {
+        let mut nodes: List[Option[Process]] = list.new()
+        for _ in 0 .. cluster.spec(c).nodes {
+            list.push(mut nodes, None)
+        }
+        list.push(mut lanes, take nodes)
+    }
+    Run(cluster: take c, scene: live.scene.new(which), lanes: take lanes)
+}
+
+/// Passes a notice on if it is about one of this run's processes.
+pub fn notice(mut r: Run, now_ms: u64, n: Notice) {
+    let run = match n {
+        Line(run, ..) => run,
+        Over(run) => run,
+    }
+    for lane in 0 .. list.len(r.lanes) {
+        for node in 0 .. list.len(r.lanes[lane]) {
+            if let Some(p) = r.lanes[lane][node] {
+                if p.run == run {
+                    match n {
+                        Line(
+                            text,
+                            ..,
+                        ) => cluster.heard(mut r.cluster, now_ms, lane, node, clone(text)),
+                        Over(..) => cluster.ended(mut r.cluster, now_ms, lane, node),
+                    }
+                    return
+                }
+            }
+        }
+    }
+}
+
+/// Carries out what the cluster asked for. A node that cannot be started or
+/// written to counts as ended.
+fn carry_out[M: send](
+    mut r: Run,
+    cli: Exec,
+    tasks: Tasks,
+    c: Clock,
+    now_ms: u64,
+    mut runs: u64,
+    to: Sender[M],
+    wrap: fn(take Notice) -> M,
+) waits {
+    for take e in take cluster.take_effects(mut r.cluster) {
+        match take e {
+            Start(lane, node) => {
+                if let Some(take old) = replace(mut r.lanes[lane][node], None) {
+                    stop(take old)
+                }
+                runs += 1
+                let program = clone(cluster.spec(r.cluster).lanes[lane].program)
+                r.lanes[lane][node] = start(cli, tasks, program, runs, to, wrap)
+                if option.is_none(r.lanes[lane][node]) {
+                    cluster.ended(mut r.cluster, now_ms, lane, node)
+                }
+            },
+            Stop(lane, node) => {
+                if let Some(take old) = replace(mut r.lanes[lane][node], None) {
+                    stop(take old)
+                }
+            },
+            Write(lane, node, line: take text) => {
+                let line = "\(text)\n"
+                let all = string.as_bytes(line)
+                let until = At(c, host.mono_ns(c) + 2000000000)
+                if let Some(take p) = replace(mut r.lanes[lane][node], None) {
+                    let mut kept = take p
+                    let mut sent = 0u64
+                    while sent < list.len(all) {
+                        let rest = list.slice(all, sent, list.len(all))
+                        match host.send_pair(mut kept.to, rest, b"", until) {
+                            Ok(n) => {
+                                sent += n
+                            },
+                            Error(_) => break,
+                        }
+                    }
+                    r.lanes[lane][node] = Some(take kept)
+                }
+            },
+        }
+    }
+}
+
+/// Goes on to `now_ms` and returns what happened. `runs` counts processes.
+pub fn advance[M: send](
+    mut r: Run,
+    cli: Exec,
+    tasks: Tasks,
+    c: Clock,
+    now_ms: u64,
+    mut runs: u64,
+    to: Sender[M],
+    wrap: fn(take Notice) -> M,
+) -> List[live.scene.Stamped] waits {
+    cluster.advance(mut r.cluster, now_ms)
+    carry_out(mut r, cli, tasks, c, now_ms, mut runs, to, wrap)
+    let events = cluster.take_events(mut r.cluster)
+    for e in events {
+        live.scene.fold(mut r.scene, e.at_ms, e.what)
+    }
+    events
+}
+
+pub fn stop_all(take r: Run) waits {
+    let Run(cluster: _, scene: _, lanes: take lanes) = take r
+    for take nodes in take lanes {
+        for take slot in take nodes {
+            if let Some(take p) = take slot {
+                stop(take p)
+            }
+        }
+    }
+}

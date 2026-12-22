@@ -6,7 +6,7 @@ const USAGE: String =
 const AT_ONCE: u64 = 3
 
 const NODES: String =
-    "echo broadcast_once broadcast broadcast_fast broadcast_batched unique_ids counter log_local log_slots log_owners txn_each txn_final"
+    "echo broadcast_once broadcast broadcast_fast broadcast_batched unique_ids unique_ids_count counter counter_shared log_local log_slots log_owners txn_each txn_final"
 
 const REPORT_MAX: u64 = 268435456
 

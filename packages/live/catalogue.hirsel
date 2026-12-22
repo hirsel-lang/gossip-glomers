@@ -1,0 +1,277 @@
+// The challenges as the playground shows them: which programs run side by
+// side, and what a person can do to them.
+
+pub type Which: codec + plain + key + send = Echo | Ids | Broadcast | Spread | Counter | Log | Txn
+
+/// What a person asks of the running nodes. Every deed goes to all lanes.
+/// `Show` starts afresh and runs the scripted demonstration, `Tap` is the
+/// challenge's main operation on one node and `Burst` the same on many.
+/// `Restart` kills a node's process and starts it again. `LoseReply` loses the
+/// key-value service's next answer to a write.
+pub type Deed: codec + plain + key + send =
+    Show
+    | Tap(u32)
+    | Burst
+    | ReadAll
+    | Cut
+    | Heal
+    | Restart(u32)
+    | LoseReply
+    | Fresh
+
+pub type Lane: send {
+    title: String,
+    how: String,
+    /// The binary each node of the lane runs.
+    program: String
+}
+
+pub type Spec: send {
+    number: String,
+    title: String,
+    task: String,
+    nodes: u64,
+    /// The key-value service the nodes use.
+    service: Option[String],
+    /// Pairs of nodes that talk to each other in each lane.
+    links: List[List[(u64, u64)]],
+    /// Which nodes a cut puts on the first side.
+    near: List[bool],
+    lanes: List[Lane],
+    /// What clicking a node does, as in "Click a node to ...".
+    tap: String,
+    show: String,
+    deeds: List[(String, Deed)]
+}
+
+pub const GRID: u64 = 5
+
+pub fn all() -> List[Which] {
+    [Echo, Ids, Broadcast, Spread, Counter, Log, Txn]
+}
+
+fn lane(title: String, program: String, how: String) -> Lane {
+    Lane(title: clone(title), how: clone(how), program: clone(program))
+}
+
+fn ring(n: u64) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    for i in 0 .. n {
+        list.push(mut out, (i, (i + 1) % n))
+    }
+    out
+}
+
+fn grid() -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    for i in 0 .. GRID * GRID {
+        if i % GRID + 1 < GRID {
+            list.push(mut out, (i, i + 1))
+        }
+        if i + GRID < GRID * GRID {
+            list.push(mut out, (i, i + GRID))
+        }
+    }
+    out
+}
+
+fn star(n: u64) -> List[(u64, u64)] {
+    let mut out: List[(u64, u64)] = list.new()
+    for i in 1 .. n {
+        list.push(mut out, (0, i))
+    }
+    out
+}
+
+fn first(n: u64, near: u64) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for i in 0 .. n {
+        list.push(mut out, i < near)
+    }
+    out
+}
+
+pub fn spec(which: Which) -> Spec {
+    match which {
+        Echo => Spec(
+            number: "1",
+            title: "Echo",
+            task: "A node must send back exactly what it receives.",
+            nodes: 1,
+            service: None,
+            links: [[]],
+            near: [true],
+            lanes: [
+                lane(
+                    "One node",
+                    "echo",
+                    "It reads a line of JSON from standard input and writes its answer to standard output.",
+                ),
+            ],
+            tap: "send it a message",
+            show: "Send three messages",
+            deeds: [("Send one", Tap(0)), ("Start over", Fresh)],
+        ),
+        Ids => Spec(
+            number: "2",
+            title: "Unique IDs",
+            task: "Nodes hand out IDs without asking each other, and no ID may ever appear twice.",
+            nodes: 3,
+            service: None,
+            links: [[], []],
+            near: first(3, 1),
+            lanes: [
+                lane(
+                    "Count only",
+                    "unique_ids_count",
+                    "An ID is the node's name and a count. The count starts again when the process does.",
+                ),
+                lane(
+                    "Count and a start mark",
+                    "unique_ids",
+                    "Each process also draws a random number when it starts and puts it in every ID.",
+                ),
+            ],
+            tap: "ask it for an ID",
+            show: "Show the failure",
+            deeds: [
+                ("Ask every node", Burst),
+                ("Kill and restart n0", Restart(0)),
+                ("Start over", Fresh),
+            ],
+        ),
+        Broadcast => Spec(
+            number: "3a to 3c",
+            title: "Broadcast",
+            task: "A value sent to one node must reach every node, even if the network is cut for a while.",
+            nodes: 5,
+            service: None,
+            links: [ring(5), ring(5)],
+            near: first(5, 2),
+            lanes: [
+                lane(
+                    "Send once",
+                    "broadcast_once",
+                    "A node passes a new value to its neighbours once and forgets it.",
+                ),
+                lane(
+                    "Repeat until confirmed",
+                    "broadcast",
+                    "A node keeps sending a value until each neighbour confirms it.",
+                ),
+            ],
+            tap: "send it the next value",
+            show: "Show the failure",
+            deeds: [("Cut the network", Cut), ("Heal it", Heal), ("Start over", Fresh)],
+        ),
+        Spread => Spec(
+            number: "3d and 3e",
+            title: "Fewer messages",
+            task: "The same broadcast between 25 nodes, with as few messages as possible.",
+            nodes: GRID * GRID,
+            service: None,
+            links: [grid(), star(GRID * GRID)],
+            near: first(GRID * GRID, 10),
+            lanes: [
+                lane(
+                    "Grid",
+                    "broadcast",
+                    "A node tells its grid neighbours about a value at once.",
+                ),
+                lane(
+                    "Hub and batches",
+                    "broadcast_batched",
+                    "A node saves up values for a quarter of a second and passes them through n0.",
+                ),
+            ],
+            tap: "send it the next value",
+            show: "Send ten values",
+            deeds: [("Cut 10 from 15", Cut), ("Heal it", Heal), ("Start over", Fresh)],
+        ),
+        Counter => Spec(
+            number: "4",
+            title: "Counter",
+            task: "Nodes add to one counter. They keep it in a store that may answer from the past.",
+            nodes: 3,
+            service: Some("seq-kv"),
+            links: [[], []],
+            near: first(3, 1),
+            lanes: [
+                lane(
+                    "One shared total",
+                    "counter_shared",
+                    "Every node swaps the same number. A swap whose reply is lost is done again.",
+                ),
+                lane(
+                    "A subtotal for each node",
+                    "counter",
+                    "Only its own node changes a subtotal, so the node can tell what already happened.",
+                ),
+            ],
+            tap: "add 1 there",
+            show: "Show the failure",
+            deeds: [
+                ("Lose the next write reply", LoseReply),
+                ("Read every node", ReadAll),
+                ("Start over", Fresh),
+            ],
+        ),
+        Log => Spec(
+            number: "5",
+            title: "Logs",
+            task: "Nodes append messages to a log, and everyone must see the same message at each offset.",
+            nodes: 2,
+            service: Some("lin-kv"),
+            links: [[], [(0, 1)]],
+            near: first(2, 1),
+            lanes: [
+                lane(
+                    "Each node by itself",
+                    "log_local",
+                    "A node numbers messages from its own memory. This passes with one node only.",
+                ),
+                lane(
+                    "One owner for each log",
+                    "log_owners",
+                    "Other nodes pass messages to the owner, which stores them before it answers.",
+                ),
+            ],
+            tap: "append a message there",
+            show: "Show the failure",
+            deeds: [
+                ("Append on both at once", Burst),
+                ("Read both", ReadAll),
+                ("Start over", Fresh),
+            ],
+        ),
+        Txn => Spec(
+            number: "6",
+            title: "Transactions",
+            task: "A transaction may write a key twice. Nobody else may see the first of those writes.",
+            nodes: 2,
+            service: None,
+            links: [[(0, 1)], [(0, 1)]],
+            near: first(2, 1),
+            lanes: [
+                lane(
+                    "Pass on every write",
+                    "txn_each",
+                    "A node sends the other one each write as it was made, one after another.",
+                ),
+                lane(
+                    "Pass on the result",
+                    "txn_final",
+                    "A node sends only the last write to each key, all in one message.",
+                ),
+            ],
+            tap: "write a key twice there",
+            show: "Show the failure",
+            deeds: [
+                ("Read both", ReadAll),
+                ("Cut the network", Cut),
+                ("Heal it", Heal),
+                ("Start over", Fresh),
+            ],
+        ),
+    }
+}

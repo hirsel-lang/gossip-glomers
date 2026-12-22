@@ -3,47 +3,153 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <link rel="icon" href="data:,">
-  <title>Gossip, two ways</title>
+  <meta name="color-scheme" content="light dark">
+  <link rel="icon" type="image/svg+xml" href="./brand/favicon.svg">
+  <title>Gossip Glomers in Hirsel</title>
   <style>
+    @font-face { font-family: Geist; src: url(./fonts/text.ttf); font-weight: 400; }
+    @font-face { font-family: Geist; src: url(./fonts/bold.ttf); font-weight: 550; }
+    :root {
+      --page: #f8f6ef; --ink: #192522; --soft: #43514a; --mute: #536059;
+      --line: #c5cac1; --pine: #184d40;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --page: #14211e; --ink: #f3f1e7; --soft: #dce1d8; --mute: #afbeb5;
+        --line: #3a5049; --pine: #a9d8c6;
+      }
+    }
     * { box-sizing: border-box; margin: 0; }
     html, body { height: 100%; }
     body {
       display: flex;
       flex-direction: column;
-      background: #f7f6f2;
-      color: #1f2328;
-      font: 14px/1.5 "Liberation Sans", Arial, sans-serif;
+      background: var(--page);
+      color: var(--ink);
+      font: 400 14px/1.5 Geist, Arial, sans-serif;
     }
+    header, footer { padding: 0 max(16px, calc((100vw - 1120px) / 2)); }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 20px;
+      min-height: 60px;
+    }
+    header a { display: flex; align-items: center; min-height: 44px; }
+    header img { display: block; height: 30px; }
+    header p { padding-left: 20px; border-left: 1px solid var(--line); font-size: 16px; }
     #stage { position: relative; flex: 1; min-height: 0; }
     #canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
     #a11y-root { position: absolute; inset: 0; pointer-events: none; overflow: hidden; opacity: 0; }
     #status { position: absolute; left: 16px; top: 16px; white-space: pre-wrap; }
     #status:empty { display: none; }
-    footer { padding: 8px 16px 10px; border-top: 1px solid #d5d3cb; font-size: 12px; color: #555e66; }
-    a { color: #1d4fb8; }
+    footer {
+      padding-top: 10px;
+      padding-bottom: 12px;
+      border-top: 1px solid var(--line);
+      font-size: 13px;
+      color: var(--mute);
+    }
+    footer a { color: var(--pine); text-underline-offset: 2px; }
+    a:focus-visible { outline: 2px solid var(--pine); outline-offset: 2px; }
+    footer summary { display: none; }
+    @media (max-width: 700px) {
+      header { min-height: 52px; gap: 14px; }
+      header img { height: 26px; }
+      header p { padding-left: 14px; font-size: 15px; }
+      footer { padding-top: 0; padding-bottom: 0; }
+      footer summary { display: block; padding: 11px 0; cursor: pointer; color: var(--soft); }
+      footer p:last-child { padding-bottom: 12px; }
+    }
   </style>
 </head>
 <body>
+  <header>
+    <a href="https://hirsel.ai">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="./brand/hirsel-cream.svg">
+        <img src="./brand/hirsel-ink.svg" alt="Hirsel">
+      </picture>
+    </a>
+    <p>Gossip Glomers</p>
+  </header>
   <div id="stage">
-    <canvas id="canvas" tabindex="0" role="application" aria-label="Two 25-node clusters"></canvas>
+    <canvas id="canvas" tabindex="0" role="application" aria-label="Running nodes of each challenge"></canvas>
     <div id="a11y-root"></div>
     <div id="status">Loading</div>
   </div>
   <footer>
-    This is a simulation running in your browser, not a Maelstrom run.
-    The challenges are <a href="https://fly.io/dist-sys/">Gossip Glomers</a> by
-    <a href="https://fly.io/">Fly.io</a>, written by
-    <a href="https://aphyr.com/">Kyle Kingsbury</a> and
-    <a href="https://github.com/benbjohnson">Ben Johnson</a>. They run on
-    <a href="https://github.com/jepsen-io/maelstrom">Maelstrom</a>, built on
-    <a href="https://jepsen.io/">Jepsen</a>.
+    <details id="about" open>
+      <summary>About this page, and credits</summary>
+      <p>
+        Every node here is a real process, the same program that Maelstrom tests. The network between the nodes
+        and their key-value stores are ours, so nothing on this page is a Maelstrom result.
+        Everyone who looks at a challenge shares its nodes.
+      </p>
+      <p>
+        The challenges are <a href="https://fly.io/dist-sys/">Gossip Glomers</a> by
+        <a href="https://fly.io/">Fly.io</a> and
+        <a href="https://aphyr.com/">Kyle Kingsbury</a>, introduced by
+        <a href="https://fly.io/blog/gossip-glomers/">Ben Johnson</a>. They run on
+        <a href="https://github.com/jepsen-io/maelstrom">Maelstrom</a>, built on
+        <a href="https://jepsen.io/">Jepsen</a>.
+      </p>
+    </details>
   </footer>
   <script type="module">
     import * as sdk from './sdk/index.js';
     import { mountHirselApp } from './web/host.js';
 
+    const LIMITS = { bytes: 60_000_000n, steps: 2_000_000_000n };
     const status = document.getElementById('status');
+    const night = matchMedia('(prefers-color-scheme: dark)');
+    // Folded on a phone. A wide window has no control to unfold it, so it opens there.
+    const narrow = matchMedia('(max-width: 700px)');
+    const fold = () => { document.getElementById('about').open = !narrow.matches; };
+    fold();
+    narrow.addEventListener('change', fold);
+
+    let app = null;
+    let socket = null;
+
+    function returned(outcome) {
+      if (outcome?.tag !== 'Returned') throw new Error(`the page stopped: ${JSON.stringify(outcome)}`);
+      return outcome.value;
+    }
+
+    function colours() {
+      returned(app.web.set_dark(night.matches, LIMITS));
+      app.schedule();
+    }
+
+    // A Wasm module cannot open a socket, so this script does and carries bytes both ways.
+    function connect() {
+      const url = new URL('./hirsel', location.href);
+      url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(url, 'hirsel.17');
+      ws.binaryType = 'arraybuffer';
+      socket = ws;
+      ws.onopen = () => {
+        returned(app.web.connected(true, LIMITS));
+        app.schedule();
+      };
+      ws.onmessage = (event) => {
+        if (!returned(app.web.hear(new Uint8Array(event.data), performance.now(), LIMITS))) ws.close();
+        app.schedule();
+      };
+      ws.onclose = () => {
+        returned(app.web.connected(false, LIMITS));
+        app.schedule();
+        setTimeout(connect, 1500);
+      };
+    }
+
+    function flush(web) {
+      const frames = returned(web.outbox(LIMITS));
+      if (socket?.readyState !== WebSocket.OPEN) return;
+      for (const frame of frames) socket.send(frame);
+    }
+
     let ready = false;
     mountHirselApp({
       canvas: document.getElementById('canvas'),
@@ -52,11 +158,16 @@
       sdkModule: sdk,
       wasmUrl: './sdk/compute.wasm',
       shaderBaseUrl: './web/shaders',
-      fonts: ['./fonts/text.ttf', './fonts/bold.ttf'],
+      fonts: ['./fonts/text.ttf', './fonts/bold.ttf', './fonts/mono.ttf'],
       onStatus(text) { if (!ready) status.textContent = text; },
-    }).then(() => {
+      afterStep: flush,
+    }).then((mounted) => {
+      app = mounted;
       ready = true;
       status.textContent = '';
+      colours();
+      night.addEventListener('change', colours);
+      connect();
     }).catch((error) => {
       console.error(error);
       status.textContent = `Could not start: ${error?.message ?? error}`;

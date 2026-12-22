@@ -1,0 +1,286 @@
+// Plays the events of a scene at the viewer's own pace. The nodes run at full
+// speed all the while; a viewer who pauses, slows down or looks back watches a
+// recording of them.
+
+/// Recorded events a viewer can go back over.
+const KEPT: u64 = 6000
+
+/// A quiet stretch longer than this is skipped when playing below full speed.
+const DULL_MS: f64 = 400.0
+
+/// How far a viewer at the live edge trails it, so that events which arrive
+/// together are still shown in their own order.
+const TRAIL_MS: f64 = 60.0
+
+pub opaque type Tape {
+    /// The scene before the first recorded event.
+    base: scene.Scene,
+    base_ms: f64,
+    events: List[scene.Stamped],
+    /// The scene at `at_ms`, which `done` events lead to.
+    shown: scene.Scene,
+    done: u64,
+    at_ms: f64,
+    /// What the page's clock lags the server's by.
+    lead_ms: f64,
+    live: bool,
+    playing: bool,
+    slow: u64
+}
+
+fn real(n: u64) -> f64 noalloc {
+    float.from_int(n)
+}
+
+pub fn new(which: catalogue.Which) -> Tape {
+    Tape(
+        base: scene.new(which),
+        base_ms: 0.0,
+        events: list.new(),
+        shown: scene.new(which),
+        done: 0,
+        at_ms: 0.0,
+        lead_ms: 0.0,
+        live: true,
+        playing: true,
+        slow: 1,
+    )
+}
+
+pub fn shown(t: Tape) -> View[scene.Scene] in t noalloc {
+    t.shown
+}
+
+pub fn at_ms(t: Tape) -> f64 noalloc {
+    t.at_ms
+}
+
+pub fn first_ms(t: Tape) -> f64 noalloc {
+    t.base_ms
+}
+
+pub fn events(t: Tape) -> View[List[scene.Stamped]] in t noalloc {
+    t.events
+}
+
+pub fn is_live(t: Tape) -> bool noalloc {
+    t.live
+}
+
+pub fn is_playing(t: Tape) -> bool noalloc {
+    t.playing
+}
+
+/// The server's clock now, as well as the page can tell.
+pub fn edge_ms(t: Tape, wall_ms: f64) -> f64 noalloc {
+    std.float.max(wall_ms + t.lead_ms - TRAIL_MS, t.base_ms)
+}
+
+fn play_to(mut t: Tape, to: f64) {
+    if to < t.at_ms {
+        t.shown = clone(t.base)
+        t.done = 0
+    }
+    while t.done < list.len(t.events) && real(t.events[t.done].at_ms) <= to {
+        scene.fold(mut t.shown, t.events[t.done].at_ms, t.events[t.done].what)
+        t.done += 1
+    }
+    t.at_ms = to
+}
+
+/// Forgets the oldest events, but never one the viewer has not seen.
+fn trim(mut t: Tape) {
+    let n = list.len(t.events)
+    if n < 2 * KEPT {
+        return
+    }
+    let gone = order.min(n - KEPT, t.done)
+    let old = replace(mut t.events, list.with_capacity(n))
+    let mut i = 0u64
+    for take e in take old {
+        if i < gone {
+            scene.fold(mut t.base, e.at_ms, e.what)
+            t.base_ms = real(e.at_ms)
+        } else {
+            list.push(mut t.events, take e)
+        }
+        i += 1
+    }
+    t.done -= gone
+}
+
+pub fn hear(mut t: Tape, take news: scene.News, wall_ms: f64) {
+    match take news {
+        Welcome(now_ms, scene: take s) => {
+            t.base = clone(s)
+            t.shown = take s
+            t.events = list.new()
+            t.done = 0
+            t.base_ms = real(now_ms)
+            t.at_ms = real(now_ms)
+            t.lead_ms = real(now_ms) - wall_ms
+            t.live = true
+            t.playing = true
+        },
+        Batch(now_ms, events: take events) => {
+            // The message that took the least time tells the offset best.
+            t.lead_ms = std.float.max(t.lead_ms, real(now_ms) - wall_ms)
+            for take e in take events {
+                list.push(mut t.events, take e)
+            }
+            trim(mut t)
+        },
+    }
+}
+
+/// When something is next seen to happen, if anything recorded is left.
+fn next_ms(t: Tape) -> Option[f64] {
+    if t.done < list.len(t.events) {
+        Some(real(t.events[t.done].at_ms))
+    } else {
+        None
+    }
+}
+
+fn busy(t: Tape) -> bool {
+    for l in t.shown.lanes {
+        if map.len(l.flight) > 0 {
+            return true
+        }
+    }
+    false
+}
+
+/// Moves on by `passed_ms` of the page's time. True when the picture changes.
+pub fn advance(mut t: Tape, wall_ms: f64, passed_ms: f64) -> bool {
+    if !t.playing {
+        return false
+    }
+    let edge = edge_ms(t, wall_ms)
+    let was = t.done
+    let moving = busy(t)
+    if t.live {
+        play_to(mut t, std.float.max(edge, t.at_ms))
+    } else {
+        let mut to = t.at_ms + passed_ms / real(t.slow)
+        if !moving {
+            let next = option.unwrap_or(next_ms(t), edge)
+            if next - to > DULL_MS {
+                to = next - DULL_MS / 2.0
+            }
+        }
+        play_to(mut t, std.float.min(to, std.float.max(edge, t.at_ms)))
+        if t.slow == 1 && t.at_ms >= edge {
+            t.live = true
+        }
+    }
+    moving || t.done != was
+}
+
+/// Whether the picture will change without anything new from the server.
+pub fn moving(t: Tape) -> bool {
+    t.playing && (busy(t) || option.is_some(next_ms(t)))
+}
+
+pub fn pause(mut t: Tape) {
+    t.playing = false
+    t.live = false
+}
+
+pub fn play(mut t: Tape) {
+    t.playing = true
+}
+
+/// Plays at one part in `slow` of full speed.
+pub fn set_slow(mut t: Tape, slow: u64) {
+    t.slow = slow
+    if slow != 1 {
+        t.live = false
+    }
+}
+
+pub fn slow(t: Tape) -> u64 noalloc {
+    t.slow
+}
+
+pub fn seek(mut t: Tape, wall_ms: f64, to_ms: f64) {
+    let edge = edge_ms(t, wall_ms)
+    play_to(mut t, std.float.clamp(to_ms, t.base_ms, edge))
+    t.playing = false
+    t.live = false
+}
+
+/// The next recorded event, alone.
+pub fn step(mut t: Tape) {
+    t.playing = false
+    t.live = false
+    if let Some(next) = next_ms(t) {
+        play_to(mut t, next)
+    }
+}
+
+pub fn catch_up(mut t: Tape, wall_ms: f64) {
+    let edge = edge_ms(t, wall_ms)
+    play_to(mut t, std.float.max(edge, t.at_ms))
+    t.playing = true
+    t.live = true
+    t.slow = 1
+}
+
+fn at(t: Tape, ms: f64) -> bool noalloc {
+    float.eq(t.at_ms, ms)
+}
+
+/// A viewer who pauses, falls behind, looks back and catches up sees at every
+/// moment what a viewer who never paused saw at that moment.
+@test
+fn looking_back_shows_what_was_there() -> Result[(), ()] {
+    let hop = scene.Hop(
+        from: Node(0),
+        to: Node(1),
+        sent_ms: 1100,
+        due_ms: 1200,
+        label: "gossip",
+        body: "{}",
+    )
+    let story: List[
+        (u64, scene.Event),
+    ] = [
+        (1000, Up(lane: 0, node: 0)),
+        (1100, Sent(lane: 0, id: 7, hop: clone(hop))),
+        (1200, Ended(lane: 0, id: 7, fate: Arrived)),
+        (1200, Holds(lane: 0, node: 1, text: "1", fill: Everything)),
+        (5000, Divided),
+        (5100, Began),
+    ]
+    let mut t = new(Broadcast)
+    hear(mut t, Welcome(now_ms: 900, scene: scene.new(Broadcast)), 10900.0)
+    for (ms, what) in story {
+        let mut one: List[scene.Stamped] = list.new()
+        list.push(mut one, scene.Stamped(at_ms: ms, what: clone(what)))
+        hear(mut t, Batch(now_ms: ms, events: take one), 10000.0 + real(ms))
+        let _ = advance(mut t, 10000.0 + real(ms) + TRAIL_MS, 16.0)
+        assert(at(t, real(ms)))
+    }
+    assert(!t.shown.cut && !t.shown.lanes[0].nodes[0].up)
+
+    seek(mut t, 16000.0, 1150.0)
+    assert(!is_live(t) && map.len(t.shown.lanes[0].flight) == 1)
+    assert(t.shown.lanes[0].nodes[0].up && t.shown.lanes[0].nodes[1].text == "")
+    step(mut t)
+    assert(map.len(t.shown.lanes[0].flight) == 0 && t.shown.lanes[0].nodes[1].text == "1")
+
+    // A quarter of full speed: 100 ms of the page's time show 25 ms.
+    seek(mut t, 16000.0, 1110.0)
+    set_slow(mut t, 4)
+    play(mut t)
+    assert(advance(mut t, 16000.0, 100.0) && at(t, 1135.0))
+    assert(advance(mut t, 16100.0, 400.0) && at(t, 1235.0))
+    // Then nothing happens for almost four seconds, which nobody has to watch.
+    let _ = advance(mut t, 16200.0, 16.0)
+    assert(at(t, 4800.0) && !t.shown.cut)
+
+    catch_up(mut t, 16300.0)
+    assert(is_live(t) && at(t, 6240.0) && !t.shown.cut)
+    Ok(())
+}

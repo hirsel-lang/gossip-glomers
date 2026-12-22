@@ -1,0 +1,870 @@
+// The network between a challenge's running nodes, and the clients that use
+// them. It reads no clock and starts no process: the caller passes the time and
+// the lines the nodes wrote, and carries out the effects.
+
+pub type Effect: send =
+    Start(lane: u64, node: u64)
+    | Stop(lane: u64, node: u64)
+    | Write(lane: u64, node: u64, line: String)
+
+type Asked: send {
+    lane: u64,
+    node: u64,
+    op: book.Op,
+    asked_ms: u64
+}
+
+type Packet: send {
+    lane: u64,
+    from: live.scene.Place,
+    to: live.scene.Place,
+    line: String,
+    /// The router loses it, whatever happens on the way.
+    doomed: bool
+}
+
+type Timer: send = Deliver(Packet) | Launch(u64, u64) | Ask(u64, u64, book.Op)
+
+type Lane: send {
+    up: List[bool],
+    store: Option[maelstrom_sim.services.Service],
+    losing: bool,
+    book: book.Book,
+    /// Nodes that may know more than their last read showed.
+    stale: List[bool],
+    looking: List[bool],
+    /// Packets and requests a viewer can see, and requests still to be made.
+    busy: u64,
+    between: u64,
+    last_ms: u64,
+    verdict: Option[(live.scene.Tone, String)]
+}
+
+type Step: send = Tell(String) | Do(live.catalogue.Deed) | Wait(u64) | Settle
+
+pub opaque type Cluster: send {
+    which: live.catalogue.Which,
+    spec: live.catalogue.Spec,
+    lanes: List[Lane],
+    draws: std.sim.world.Plan,
+    now_ms: u64,
+    next: u64,
+    due: Heap[(u64, u64)],
+    timers: Map[u64, Timer],
+    asked: Map[u64, Asked],
+    cut: bool,
+    value: i64,
+    script: List[Step],
+    step_ms: u64,
+    settle_by_ms: u64,
+    events: List[live.scene.Stamped],
+    effects: List[Effect]
+}
+
+const CLIENT: String = "c1"
+
+/// How long a message to or from a client takes.
+const CLIENT_MS: u64 = 60
+
+/// Operations one run takes before it has to start over.
+const FULL: i64 = 200
+
+/// Requests a viewer may have waiting. The nodes' own setup does not count.
+const WAITING: u64 = 60
+
+/// How long nodes that still have work may stay silent. A little more than
+/// the longest time they wait before repeating a message.
+fn quiet_ms(which: live.catalogue.Which) -> u64 noalloc {
+    match which {
+        Echo | Ids => 150,
+        Broadcast | Counter | Txn => 800,
+        Log => 1300,
+        Spread => 1600,
+    }
+}
+
+fn say(mut c: Cluster, take what: live.scene.Event) {
+    list.push(mut c.events, live.scene.Stamped(at_ms: c.now_ms, what: take what))
+}
+
+fn small(n: u64) -> u32 noalloc {
+    int.truncate(n)
+}
+
+fn after(mut c: Cluster, ms: u64, take t: Timer) -> u64 {
+    let id = c.next
+    c.next += 1
+    heap.push(mut c.due, (c.now_ms + ms, id))
+    map.insert(mut c.timers, id, take t)
+    id
+}
+
+fn flags(n: u64) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for _ in 0 .. n {
+        list.push(mut out, false)
+    }
+    out
+}
+
+fn start_all(mut c: Cluster) {
+    c.lanes = list.new()
+    c.due = heap.new()
+    c.timers = map.new()
+    c.asked = map.new()
+    c.cut = false
+    c.value = 0
+    c.script = list.new()
+    say(mut c, Began)
+    let nodes = c.spec.nodes
+    for lane in 0 .. list.len(c.spec.lanes) {
+        let store = match c.spec.service {
+            Some(name) => Some(maelstrom_sim.services.new(
+                if name == maelstrom.kv.SEQUENTIAL {
+                    Sequential
+                } else {
+                    Linearizable
+                },
+            )),
+            None => None,
+        }
+        list.push(
+            mut c.lanes,
+            Lane(
+                up: flags(nodes),
+                store: take store,
+                losing: false,
+                book: book.new(c.which, nodes),
+                stale: flags(nodes),
+                looking: flags(nodes),
+                busy: 0,
+                between: 0,
+                last_ms: c.now_ms,
+                verdict: None,
+            ),
+        )
+        for node in 0 .. nodes {
+            launch(mut c, lane, node)
+        }
+    }
+}
+
+/// `seed` draws the delays of messages.
+pub fn new(which: live.catalogue.Which, seed: u64, now_ms: u64) -> Cluster {
+    let mut c = Cluster(
+        which,
+        spec: live.catalogue.spec(which),
+        lanes: list.new(),
+        draws: std.sim.world.plan(seed),
+        now_ms,
+        next: 1,
+        due: heap.new(),
+        timers: map.new(),
+        asked: map.new(),
+        cut: false,
+        value: 0,
+        script: list.new(),
+        step_ms: 0,
+        settle_by_ms: 0,
+        events: list.new(),
+        effects: list.new(),
+    )
+    start_all(mut c)
+    c
+}
+
+pub fn spec(c: Cluster) -> View[live.catalogue.Spec] in c noalloc {
+    c.spec
+}
+
+pub fn verdict(c: Cluster, lane: u64) -> View[Option[(live.scene.Tone, String)]] in c noalloc {
+    c.lanes[lane].verdict
+}
+
+/// Whether the demonstration has ended.
+pub fn done(c: Cluster) -> bool {
+    list.is_empty(c.script)
+}
+
+pub fn take_events(mut c: Cluster) -> List[live.scene.Stamped] {
+    replace(mut c.events, list.new())
+}
+
+pub fn take_effects(mut c: Cluster) -> List[Effect] {
+    replace(mut c.effects, list.new())
+}
+
+/// When `advance` next has work to do.
+pub fn next_ms(c: Cluster) -> u64 {
+    let mut at = c.now_ms + 100
+    if let Some((due, _)) = heap.peek(c.due) {
+        at = order.min(at, due)
+    }
+    at
+}
+
+fn quoted(s: String) -> String {
+    let mut out = ""
+    std.json.push_quoted(mut out, s)
+    out
+}
+
+fn names(c: Cluster) -> String {
+    let mut out = ""
+    for i in 0 .. c.spec.nodes {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"n\(i)\"")
+    }
+    out
+}
+
+fn topology(c: Cluster, lane: u64) -> String {
+    let mut out = ""
+    for i in 0 .. c.spec.nodes {
+        let mut near = ""
+        for (a, b) in c.spec.links[lane] {
+            if a == i || b == i {
+                if !string.is_empty(near) {
+                    string.push(mut near, ",")
+                }
+                string.push(mut near, "\"n\(a + b - i)\"")
+            }
+        }
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"n\(i)\":[\(near)]")
+    }
+    out
+}
+
+/// Requests a viewer is not shown: they set the nodes up, or read a broadcast
+/// node after it heard something.
+fn unseen(op: book.Op) -> bool noalloc {
+    match op {
+        Init | Topology | Values => true,
+        _ => false,
+    }
+}
+
+fn request(mut c: Cluster, lane: u64, node: u64, take op: book.Op) {
+    let id = c.next
+    c.next += 1
+    let members = match op {
+        Init => "\"type\":\"init\",\"node_id\":\"n\(node)\",\"node_ids\":[\(names(c))]",
+        Topology => "\"type\":\"topology\",\"topology\":{\(topology(c, lane))}",
+        _ => book.request(op),
+    }
+    let line = "{\"src\":\"\(CLIENT)\",\"dest\":\"n\(node)\",\"body\":{\"msg_id\":\(id),\(members)}}"
+    book.ask(mut c.lanes[lane].book, op)
+    if unseen(op) {
+        list.push(mut c.effects, Write(lane, node, line: take line))
+    } else {
+        say(mut c, Asked(lane: small(lane), op: id, node: small(node), text: book.told(op)))
+        c.lanes[lane].busy += 1
+        send(mut c, lane, You, Node(small(node)), take line, false)
+    }
+    map.insert(mut c.asked, id, Asked(lane, node, op: take op, asked_ms: c.now_ms))
+}
+
+/// A few words for a message on its way.
+fn label(body: std.json.Json) -> String {
+    let kind = match std.json.text_field(body, "type") {
+        Ok(text) => string.from(text),
+        Error(_) => return "?",
+    }
+    for key in ["echo", "id", "value", "message", "msg", "delta"] {
+        if let Some(x) = std.json.field(body, key) {
+            if let Some(n) = std.json.as_i64(x) {
+                return "\(kind) \(n)"
+            }
+            if let Some(s) = std.json.as_text(x) {
+                return "\(kind) \(s)"
+            }
+        }
+    }
+    if let Some(xs) = std.json.field(body, "messages") {
+        if let Some(n) = std.json.array_len(xs) {
+            if n != 1 {
+                return "\(kind) \(n) values"
+            }
+            if let Some(x) = std.json.as_i64(option.unwrap(std.json.array_get(xs, 0))) {
+                return "\(kind) \(x)"
+            }
+        }
+    }
+    for key in ["txn", "changes"] {
+        if let Some(xs) = std.json.field(body, key) {
+            let mut said = clone(kind)
+            for i in 0 .. option.unwrap_or(std.json.array_len(xs), 0) {
+                let x = option.unwrap(std.json.array_get(xs, i))
+                let at: u64 = if key == "txn" {
+                    2
+                } else {
+                    1
+                }
+                if let Some(value) = std.json.array_get(x, at) {
+                    if let Some(n) = std.json.as_i64(value) {
+                        string.push(mut said, " \(n)")
+                    }
+                }
+            }
+            return said
+        }
+    }
+    if let (Ok(from), Ok(to)) = (maelstrom.node.raw(body, "from"), maelstrom.node.raw(body, "to")) {
+        if string.byte_len(from) + string.byte_len(to) < 12 {
+            return "\(kind) \(from) to \(to)"
+        }
+    }
+    kind
+}
+
+fn clipped(s: String) -> String {
+    let most = 160u64
+    if string.byte_len(s) <= most {
+        return clone(s)
+    }
+    "\(string.lossy_utf8(list.slice(string.as_bytes(s), 0, most)))…"
+}
+
+fn send(
+    mut c: Cluster,
+    lane: u64,
+    from: live.scene.Place,
+    to: live.scene.Place,
+    take line: String,
+    doomed: bool,
+) {
+    let ms = match (from, to) {
+        (You, _) | (_, You) => CLIENT_MS,
+        _ => 50 + std.sim.world.pick(mut c.draws, 101),
+    }
+    let (said, shown) = region r {
+        match std.json.parse(r, line) {
+            Ok(doc) => match std.json.field(doc, "body") {
+                Some(
+                    body,
+                ) => (label(body), clipped(result.unwrap_or(maelstrom.node.raw(doc, "body"), ""))),
+                None => ("?", clipped(line)),
+            },
+            Error(_) => ("?", clipped(line)),
+        }
+    }
+    let id = after(mut c, ms, Deliver(Packet(lane, from, to, line: take line, doomed)))
+    let hop = live.scene.Hop(
+        from,
+        to,
+        sent_ms: c.now_ms,
+        due_ms: c.now_ms + ms,
+        label: take said,
+        body: take shown,
+    )
+    c.lanes[lane].busy += 1
+    c.lanes[lane].last_ms = c.now_ms
+    if live.scene.between_nodes(hop) {
+        c.lanes[lane].between += 1
+    }
+    say(mut c, Sent(lane: small(lane), id, hop: take hop))
+}
+
+fn launch(mut c: Cluster, lane: u64, node: u64) {
+    list.push(mut c.effects, Start(lane, node))
+    request(mut c, lane, node, Init)
+}
+
+fn holding(mut c: Cluster, lane: u64) {
+    for node in 0 .. c.spec.nodes {
+        let (take text, fill) = book.holds(c.lanes[lane].book, node)
+        say(mut c, Holds(lane: small(lane), node: small(node), text: take text, fill))
+    }
+}
+
+/// A node's answer to a client.
+fn answered(mut c: Cluster, line: String) {
+    region r {
+        let Ok(doc) = std.json.parse(r, line) else {
+            return
+        }
+        let Some(body) = std.json.field(doc, "body") else {
+            return
+        }
+        let Ok(id) = std.json.u64_field(body, "in_reply_to") else {
+            return
+        }
+        let Some(take a) = map.remove(mut c.asked, id) else {
+            return
+        }
+        let said = book.answer(mut c.lanes[a.lane].book, a.node, a.op, body)
+        match a.op {
+            Init => {
+                c.lanes[a.lane].up[a.node] = true
+                say(mut c, Up(lane: small(a.lane), node: small(a.node)))
+                if let Broadcast | Spread = c.which {
+                    request(mut c, a.lane, a.node, Topology)
+                }
+            },
+            Topology => (),
+            Values => {
+                c.lanes[a.lane].looking[a.node] = false
+                let (take text, fill) = book.holds(c.lanes[a.lane].book, a.node)
+                say(mut c, Holds(lane: small(a.lane), node: small(a.node), text: take text, fill))
+            },
+            _ => {
+                c.lanes[a.lane].busy -= 1
+                let text = option.unwrap_or(said, "an answer that makes no sense")
+                say(mut c, Answered(lane: small(a.lane), op: id, text: take text))
+                holding(mut c, a.lane)
+            },
+        }
+    }
+}
+
+/// Applies a request at the key-value service and sends its answer back.
+fn serve(mut c: Cluster, p: Packet) {
+    let Node(n) = p.from else {
+        return
+    }
+    let Some(take service) = clone(c.spec.service) else {
+        return
+    }
+    let mut kind = ""
+    let mut answer = ""
+    region r {
+        let Ok(doc) = std.json.parse(r, p.line) else {
+            return
+        }
+        let Some(body) = std.json.field(doc, "body") else {
+            return
+        }
+        let Some(mut store) = replace(mut c.lanes[p.lane].store, None) else {
+            return
+        }
+        let mut b = std.json.builder()
+        std.json.begin_object(mut b)
+        match maelstrom_sim.services.decode(body) {
+            Ok(take op) => match maelstrom_sim.services.apply(mut store, mut c.draws, "n\(n)", op) {
+                Ok(Value(value)) => {
+                    kind = "read_ok"
+                    std.json.builder_field_str(mut b, "type", kind)
+                    result.unwrap(std.json.builder_field_raw(mut b, "value", value))
+                },
+                Ok(Done) => {
+                    kind = "\(result.unwrap_or(std.json.text_field(body, "type"), "write"))_ok"
+                    std.json.builder_field_str(mut b, "type", kind)
+                },
+                Error((code, reason)) => {
+                    std.json.builder_field_str(mut b, "type", "error")
+                    std.json.builder_field_u64(mut b, "code", code)
+                    std.json.builder_field_str(mut b, "text", reason)
+                },
+            },
+            Error(_) => {
+                std.json.builder_field_str(mut b, "type", "error")
+                std.json.builder_field_u64(mut b, "code", maelstrom.node.NOT_SUPPORTED)
+            },
+        }
+        c.lanes[p.lane].store = Some(take store)
+        if let Ok(Some(id)) = std.json.opt_u64_field(body, "msg_id") {
+            std.json.builder_field_u64(mut b, "in_reply_to", id)
+        }
+        std.json.end_object(mut b)
+        answer = std.json.finish_builder(take b)
+    }
+    let lost = c.lanes[p.lane].losing && kind == "cas_ok"
+    if lost {
+        c.lanes[p.lane].losing = false
+    }
+    let line = "{\"src\":\(quoted(service)),\"dest\":\"n\(n)\",\"body\":\(answer)}"
+    send(mut c, p.lane, Store, Node(n), take line, lost)
+}
+
+fn divided(c: Cluster, from: live.scene.Place, to: live.scene.Place) -> bool {
+    match (from, to) {
+        (Node(a), Node(b)) => c.cut && c.spec.near[int.widen(a)] != c.spec.near[int.widen(b)],
+        _ => false,
+    }
+}
+
+fn arrive(mut c: Cluster, id: u64, take p: Packet) {
+    let l = p.lane
+    c.lanes[l].busy -= 1
+    c.lanes[l].last_ms = c.now_ms
+    let fate: live.scene.Fate = if divided(c, p.from, p.to) {
+        Cutoff
+    } else if p.doomed {
+        Dropped
+    } else {
+        match p.to {
+            Node(n) if !c.lanes[l].up[int.widen(n)] => Dropped,
+            _ => Arrived,
+        }
+    }
+    say(mut c, Ended(lane: small(l), id, fate))
+    if fate != Arrived {
+        return
+    }
+    match p.to {
+        You => answered(mut c, p.line),
+        Store => serve(mut c, p),
+        Node(n) => {
+            if let Broadcast | Spread = c.which {
+                c.lanes[l].stale[int.widen(n)] = true
+            }
+            list.push(mut c.effects, Write(lane: l, node: int.widen(n), line: clone(p.line)))
+        },
+    }
+}
+
+/// Takes in a line a node wrote.
+pub fn heard(mut c: Cluster, now_ms: u64, lane: u64, node: u64, take line: String) {
+    c.now_ms = now_ms
+    let mut to: Option[live.scene.Place] = None
+    let mut shown = true
+    region r {
+        if let Ok(doc) = std.json.parse(r, line) {
+            if let Ok(dest) = std.json.text_field(doc, "dest") {
+                if dest == CLIENT {
+                    to = Some(You)
+                    if let Some(body) = std.json.field(doc, "body") {
+                        if let Ok(id) = std.json.u64_field(body, "in_reply_to") {
+                            if let Some(a) = map.get(c.asked, id) {
+                                shown = !unseen(a.op)
+                            }
+                        }
+                    }
+                } else if option.unwrap_or(c.spec.service, "") == dest {
+                    to = Some(Store)
+                } else {
+                    for i in 0 .. c.spec.nodes {
+                        if dest == "n\(i)" {
+                            to = Some(Node(small(i)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let Some(place) = to else {
+        return
+    }
+    if shown {
+        send(mut c, lane, Node(small(node)), place, take line, false)
+    } else {
+        answered(mut c, line)
+    }
+}
+
+/// Takes in that a node's process ended by itself.
+pub fn ended(mut c: Cluster, now_ms: u64, lane: u64, node: u64) {
+    c.now_ms = now_ms
+    down(mut c, lane, node)
+    let title = clone(c.spec.lanes[lane].title)
+    say(mut c, Told("n\(node) of \"\(title)\" stopped by itself. Start over to go on."))
+}
+
+fn down(mut c: Cluster, lane: u64, node: u64) {
+    c.lanes[lane].up[node] = false
+    c.lanes[lane].looking[node] = false
+    book.forget(mut c.lanes[lane].book, node)
+    say(mut c, Down(lane: small(lane), node: small(node)))
+    let mut gone: List[u64] = list.new()
+    for (id, a) in c.asked {
+        if a.lane == lane && a.node == node {
+            list.push(mut gone, id)
+        }
+    }
+    for id in gone {
+        if let Some(take a) = map.remove(mut c.asked, id) {
+            if !unseen(a.op) {
+                c.lanes[lane].busy -= 1
+                say(mut c, Answered(lane: small(lane), op: id, text: "no answer"))
+            }
+        }
+    }
+}
+
+fn full(mut c: Cluster) -> bool {
+    if c.value >= FULL {
+        say(mut c, Told("This run has taken all it can. Start over to go on."))
+        return true
+    }
+    waiting(c) >= WAITING
+}
+
+fn tap(mut c: Cluster, node: u64) {
+    if full(mut c) {
+        return
+    }
+    c.value += 1
+    let v = c.value
+    if let Txn = c.which {
+        c.value += 1
+    }
+    for lane in 0 .. list.len(c.lanes) {
+        let op: book.Op = match c.which {
+            Echo => Echo("hello \(v)"),
+            Ids => Generate,
+            Broadcast | Spread => Send(v),
+            Counter => Add(1),
+            Log => Append(v),
+            Txn => Twice(v, v + 1),
+        }
+        request(mut c, lane, node, take op)
+        // The other node is read all the while its copy is on the way.
+        if let Txn = c.which {
+            for i in 1u64 .. 9 {
+                c.lanes[lane].busy += 1
+                let _ = after(mut c, i * 60, Ask(lane, 1 - node, Look))
+            }
+        }
+    }
+}
+
+fn waiting(c: Cluster) -> u64 {
+    let mut n = 0u64
+    for (_, a) in c.asked {
+        if !unseen(a.op) {
+            n += 1
+        }
+    }
+    n
+}
+
+fn read_all(mut c: Cluster) {
+    let op: book.Op = match c.which {
+        Counter => Total,
+        Log => Poll,
+        Txn => Look,
+        _ => return,
+    }
+    if waiting(c) >= WAITING {
+        return
+    }
+    for lane in 0 .. list.len(c.lanes) {
+        for node in 0 .. c.spec.nodes {
+            request(mut c, lane, node, clone(op))
+        }
+    }
+}
+
+fn act(mut c: Cluster, deed: live.catalogue.Deed) {
+    match deed {
+        Show => {
+            start_all(mut c)
+            c.script = demonstration(c.which)
+            c.step_ms = c.now_ms
+            c.settle_by_ms = 0
+        },
+        Fresh => {
+            start_all(mut c)
+        },
+        Tap(node) => {
+            if int.widen(node) < c.spec.nodes {
+                tap(mut c, int.widen(node))
+            }
+        },
+        Burst => match c.which {
+            Spread => for i in 0u64 .. 10 {
+                tap(mut c, (i * 7 + 3) % c.spec.nodes)
+            },
+            _ => for i in 0 .. c.spec.nodes {
+                tap(mut c, i)
+            },
+        },
+        ReadAll => read_all(mut c),
+        Cut => if !c.cut && c.spec.nodes > 1 {
+            c.cut = true
+            say(mut c, Divided)
+        },
+        Heal => if c.cut {
+            c.cut = false
+            say(mut c, Healed)
+        },
+        LoseReply => {
+            for lane in 0 .. list.len(c.lanes) {
+                c.lanes[lane].losing = true
+            }
+            say(mut c, Told("The store's next answer to a write will be lost."))
+        },
+        Restart(n) => {
+            let node: u64 = int.widen(n)
+            if node >= c.spec.nodes {
+                return
+            }
+            for lane in 0 .. list.len(c.lanes) {
+                if c.lanes[lane].up[node] {
+                    list.push(mut c.effects, Stop(lane, node))
+                    down(mut c, lane, node)
+                    c.lanes[lane].busy += 1
+                    let _ = after(mut c, 700, Launch(lane, node))
+                }
+            }
+        },
+    }
+}
+
+/// Carries out what a person asked for.
+pub fn ask(mut c: Cluster, now_ms: u64, deed: live.catalogue.Deed) {
+    c.now_ms = now_ms
+    act(mut c, deed)
+    watch(mut c)
+}
+
+fn demonstration(which: live.catalogue.Which) -> List[Step] {
+    match which {
+        Echo => [Do(Tap(0)), Wait(400), Do(Tap(0)), Wait(400), Do(Tap(0)), Settle],
+        Ids => [
+            Tell("Every node hands out an ID."),
+            Do(Burst),
+            Settle,
+            Wait(500),
+            Tell("The process of n0 is killed and started again."),
+            Do(Restart(0)),
+            Settle,
+            Wait(300),
+            Tell("The new process of n0 hands out its first ID."),
+            Do(Tap(0)),
+            Settle,
+        ],
+        Broadcast => [
+            Tell("Value 1 goes to n0 and reaches everyone."),
+            Do(Tap(0)),
+            Settle,
+            Tell("The network is cut. n0 and n1 can reach each other, but not the rest."),
+            Do(Cut),
+            Wait(500),
+            Tell("Value 2 goes to n0. Copies for the other side are lost at the cut."),
+            Do(Tap(0)),
+            Wait(2500),
+            Tell("The network heals."),
+            Do(Heal),
+            Settle,
+        ],
+        Spread => [Tell("Ten values go to ten different nodes."), Do(Burst), Settle],
+        Counter => [
+            Tell("Each node adds 1."),
+            Do(Tap(0)),
+            Settle,
+            Do(Tap(1)),
+            Settle,
+            Do(Tap(2)),
+            Settle,
+            Tell("n1 adds 1 more. The store makes the change, but its answer gets lost."),
+            Do(LoseReply),
+            Do(Tap(1)),
+            Settle,
+            Tell("Four additions were made. Every node is read."),
+            Do(ReadAll),
+            Settle,
+        ],
+        Log => [
+            Tell("Both nodes get a message for the same log at the same time."),
+            Do(Burst),
+            Settle,
+            Tell("The log is read from both nodes."),
+            Do(ReadAll),
+            Settle,
+        ],
+        Txn => [
+            Tell("One transaction on n0 writes a key twice, while n1 is read over and over."),
+            Do(Tap(0)),
+            Settle,
+        ],
+    }
+}
+
+fn all_up(c: Cluster) -> bool {
+    for l in c.lanes {
+        if list.contains(l.up, false) {
+            return false
+        }
+    }
+    true
+}
+
+fn quiet(c: Cluster, lane: u64) -> bool {
+    let l = c.lanes[lane]
+    l.busy == 0
+        && !list.contains(l.stale, true)
+        && !list.contains(l.looking, true)
+        && c.now_ms >= l.last_ms + quiet_ms(c.which)
+}
+
+/// Runs the demonstration as far as it can go now.
+fn perform(mut c: Cluster) {
+    while !list.is_empty(c.script) && c.now_ms >= c.step_ms {
+        if c.settle_by_ms == 0 {
+            c.settle_by_ms = c.now_ms + 10000
+        }
+        let late = c.now_ms >= c.settle_by_ms
+        if !all_up(c) && !late {
+            return
+        }
+        if let Settle = c.script[0] {
+            for lane in 0 .. list.len(c.lanes) {
+                if !quiet(c, lane) && !late {
+                    return
+                }
+            }
+        }
+        let step = list.remove(mut c.script, 0)
+        c.settle_by_ms = 0
+        match take step {
+            Settle => (),
+            Tell(take text) => say(mut c, Told(take text)),
+            Wait(ms) => {
+                c.step_ms = c.now_ms + ms
+            },
+            Do(deed) => act(mut c, deed),
+        }
+    }
+}
+
+/// Reads nodes that heard something, and says what each lane shows.
+fn watch(mut c: Cluster) {
+    for lane in 0 .. list.len(c.lanes) {
+        for node in 0 .. c.spec.nodes {
+            if c.lanes[lane].stale[node] && !c.lanes[lane].looking[node] && c.lanes[lane].up[node] {
+                c.lanes[lane].stale[node] = false
+                c.lanes[lane].looking[node] = true
+                request(mut c, lane, node, Values)
+            }
+        }
+        let now = book.verdict(c.lanes[lane].book, quiet(c, lane), c.cut, c.lanes[lane].between)
+        if now != c.lanes[lane].verdict {
+            if let Some((tone, text)) = now {
+                say(mut c, Said(lane: small(lane), tone, text: clone(text)))
+            }
+            c.lanes[lane].verdict = take now
+        }
+    }
+}
+
+/// Delivers what is due by `now_ms` and goes on with the demonstration.
+pub fn advance(mut c: Cluster, now_ms: u64) {
+    while let Some((due, id)) = option.copied(heap.peek(c.due)) {
+        if due > now_ms {
+            break
+        }
+        let _ = heap.pop(mut c.due)
+        c.now_ms = order.max(c.now_ms, due)
+        match map.remove(mut c.timers, id) {
+            Some(Deliver(take p)) => arrive(mut c, id, take p),
+            Some(Launch(lane, node)) => {
+                c.lanes[lane].busy -= 1
+                launch(mut c, lane, node)
+            },
+            Some(Ask(lane, node, take op)) => {
+                c.lanes[lane].busy -= 1
+                request(mut c, lane, node, take op)
+            },
+            None => (),
+        }
+    }
+    c.now_ms = order.max(c.now_ms, now_ms)
+    perform(mut c)
+    watch(mut c)
+}

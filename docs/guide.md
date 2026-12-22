@@ -74,23 +74,46 @@ A replay shows what the simulator did, not what Maelstrom did. Maelstrom's runs 
 
 ## Open the playground
 
+The playground needs the policy that `tools/setup` writes and the nodes that `stages build` builds. Build the page and its server:
+
 ```sh
 "$HIRSEL" sdk ts playground --target wasm32-unknown-unknown -o dist/sdk
 "$HIRSEL" assets export playground --from ui_host_web --output dist/assets
-"$HIRSEL" run tools/page -- 8790
+LIVE='.bin/live.hdata echo,unique_ids_count,unique_ids,broadcast_once,broadcast,broadcast_batched,counter_shared,counter,log_local,log_owners,txn_each,txn_final'
+"$HIRSEL" build tools/live --grant Dir=. --grant 'Net=Listen 127.0.0.1/32 0-65535' \
+  --grant Clock --grant Tasks --grant Stdout --grant "Exec=$LIVE" -o .bin/playground_server
+.bin/playground_server "--hirsel-exec=$LIVE" 8790
 ```
 
-Both output directories must not exist yet. The last command prints the address.
+`dist/sdk` and `dist/assets` must not exist yet. The last command prints the address. It serves this machine only. To put it behind a proxy, add the address people will use, such as `https://example.org:8476`, after the port. Build the server again whenever `.bin/live.hdata` changes, because the build fixes its contents.
 
-Two clusters of 25 nodes get the same values, the same cuts and the same seed. The first passes every value along a grid at once, as in stage 3c. The second collects values for 250 ms and sends them through a hub, as in stage 3e. Try this:
+### Live challenges
+
+Each challenge has a tab, and its nodes are real processes: the programs in [`nodes`](../nodes) that Maelstrom also tests. The server starts them, carries their messages and answers for the key-value stores. Everyone who opens a challenge shares its nodes, and they stop 10 seconds after the last viewer leaves.
+
+Most tabs run two programs side by side, a simple one that fails and the one that repairs it. Try **Broadcast**:
+
+1. Press **Show the failure**. The page sends a value, cuts the network, sends another and heals the network. One side ends as **Broken**, the other as **Holds**.
+2. Click a node to send it a value yourself. Use **Cut the network** and **Heal it** at any moment.
+3. Press **Pause**, choose **Quarter** or **1/20**, or drag the slider to look back. This changes only what you see. The nodes keep running, and **Back to now** catches up with them.
+
+The page judges what the nodes answered. Maelstrom does not run here, so none of this is a Maelstrom result. [The evidence](evidence.md) has those.
+
+To run every demonstration without a browser and compare the outcomes with what the page promises:
+
+```sh
+.bin/playground_server "--hirsel-exec=$LIVE" check
+```
+
+### Simulator
+
+The last tab runs no processes. It simulates two clusters of 25 nodes in the page, with the same values, the same cuts and the same seed. The first passes every value along a grid at once, as in stage 3c. The second collects values for 250 ms and sends them through a hub, as in stage 3e. Its clock is simulated time.
 
 1. Click a node to send a value and let it spread. The number in each node counts the values it knows.
 2. Press **Cut 10 from 15**, then send another value. Cut links turn red.
 3. Press **Heal**. Both clusters catch up. Compare how many messages and how much time that took.
 4. Press **Pause** and drop or delay a message on one side. **Next event** moves one step at a time.
-5. Press **Back 50 ms** or drag the slider. The nodes' state goes back too, because the page replays the recorded inputs from the start.
-
-The clock on the page is simulated time. Nothing on the page is a Maelstrom result.
+5. Press **Back 50 ms** or drag the slider. Here the nodes' state goes back too, because the page replays the recorded inputs from the start.
 
 ## Write a node
 

@@ -1,0 +1,198 @@
+// One browser's connection. It answers requests for the page's files until the
+// browser asks for a WebSocket, and then passes messages between that and the
+// hub.
+
+/// What a connection's task waits for.
+pub type Notice: send =
+    Wire(std.websocket.Event)
+    /// A message for the browser.
+    | Push(Bytes)
+    | Lost
+    /// The hub gives up on this browser.
+    | Kick
+
+pub type ToHub: send =
+    Join(id: u64, to: Sender[Notice])
+    | Leave(id: u64)
+    | From(id: u64, data: Bytes)
+    | Node(runner.Notice)
+
+/// The only path the WebSocket library upgrades.
+const LIVE: String = "/hirsel"
+
+/// Messages that may wait for a browser before the hub gives up on it.
+const QUEUE: u64 = 1024
+
+type Reading: send {
+    reader: std.wsock.Reader,
+    to: Sender[Notice]
+}
+
+fn last(e: std.websocket.Event) -> bool noalloc {
+    match e {
+        Closed(_) | Reject(_) | Ended => true,
+        _ => false,
+    }
+}
+
+fn read_loop(take job: Reading) waits {
+    let Reading(reader: take initial, to: take owner) = take job
+    let mut input = take initial
+    loop {
+        let Ok(take e) = std.wsock.read(mut input, Never) else {
+            let _ = channel.send(owner, Lost)
+            return
+        }
+        let over = last(e)
+        if let Error(_) = channel.send(owner, Wire(take e)) {
+            return
+        }
+        if over {
+            return
+        }
+    }
+}
+
+fn drain(
+    mut writer: std.wsock.Writer,
+    mut output: std.wsock.Outbound,
+    until: Until,
+) -> Result[(), std.wsock.Error] waits {
+    while !std.wsock.flush(mut writer, mut output, until)? {}
+    Ok(())
+}
+
+fn write(
+    mut writer: std.wsock.Writer,
+    mut output: std.wsock.Outbound,
+    opcode: u8,
+    payload: Bytes,
+    until: Until,
+) -> Result[(), std.wsock.Error] waits {
+    let mut frame: Bytes = list.new()
+    std.wsock.encode(mut output, mut frame, true, opcode, payload)?
+    let _ = std.wsock.stage(mut writer, take frame)
+    drain(mut writer, mut output, until)
+}
+
+pub type Job: send {
+    socket: Socket,
+    peer: Addr,
+    slot: std.wsock.Pending,
+    config: std.wsock.Config,
+    clock: Clock,
+    tasks: Tasks,
+    hub: Sender[ToHub],
+    id: u64,
+    root: Dir
+}
+
+pub fn run(take job: Job) waits {
+    let Job(
+        socket: take socket,
+        peer,
+        slot: take slot,
+        config: take config,
+        clock: c,
+        tasks,
+        hub: take hub,
+        id,
+        root,
+    ) = take job
+    let served = std.wsock.server_with_http(
+        take socket,
+        take slot,
+        peer.ip,
+        config,
+        c,
+        host.mono_ns(c),
+        scoped fn(
+            input: Bytes,
+            head: std.http1.Head,
+        ) -> Result[Option[std.http.Response], std.http.HandlerError] waits {
+            let target = list.slice(input, head.target.start, head.target.end)
+            let end = option.unwrap_or(
+                list.find_byte(target, 0, list.len(target), b'?'),
+                list.len(target),
+            )
+            let path = list.slice(target, 0, end)
+            if path == string.as_bytes(LIVE) {
+                return Ok(None)
+            }
+            Ok(Some(files.respond(root, string.lossy_utf8(path))?))
+        },
+        scoped fn(_from: Ip) -> bool {
+            true
+        },
+    )
+    let Ok(
+        Some(
+            std.wsock.Upgraded(
+                reader: take reader,
+                writer: take first_writer,
+                timers: take first_timers,
+                pending: take lease,
+                ..,
+            ),
+        ),
+    ) = take served else {
+        return
+    }
+    let mut timers = take first_timers
+    std.wsock.welcomed(mut timers)
+    std.wsock.hello_accepted(take lease)
+    let mut writer = take first_writer
+    let Ok(take first_output) = std.wsock.outbound(Server, config, None) else {
+        return
+    }
+    let mut output = take first_output
+    let (tx, rx): (Sender[Notice], Receiver[Notice]) = channel.new(QUEUE)
+    let mut reading = task.spawn(
+        tasks,
+        bytes 4194304,
+        Reading(reader: take reader, to: channel.sender(tx)),
+        read_loop,
+    )
+    let mut closed = false
+    if let Ok(()) = channel.send(hub, Join(id, to: take tx)) {
+        while let Ok(take notice) = channel.receive(rx) {
+            let until = At(c, host.mono_ns(c) + 10000000000)
+            match take notice {
+                Wire(Message(take data)) => {
+                    if let Error(_) = channel.send(hub, From(id, data: take data)) {
+                        break
+                    }
+                },
+                Wire(Ping(payload)) => {
+                    std.wsock.pong(mut writer, payload)
+                    if let Error(_) = drain(mut writer, mut output, until) {
+                        break
+                    }
+                },
+                Wire(Closed(theirs)) => {
+                    let mut payload: Bytes = list.new()
+                    std.websocket.control(theirs, mut payload)
+                    let _ = write(mut writer, mut output, 8, payload, until)
+                    closed = true
+                    break
+                },
+                Wire(Reject(_)) | Wire(Ended) | Lost => {
+                    closed = true
+                    break
+                },
+                Wire(_) => (),
+                Push(take data) => {
+                    if let Error(_) = write(mut writer, mut output, 2, data, until) {
+                        break
+                    }
+                },
+                Kick => break,
+            }
+        }
+        let _ = channel.send(hub, Leave(id))
+    }
+    if !closed {
+        task.cancel(mut reading)
+    }
+    let _ = task.join(take reading)
+}

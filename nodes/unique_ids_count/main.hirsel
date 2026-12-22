@@ -1,0 +1,10 @@
+/// Every process of a node starts with the same mark, so a restarted node
+/// hands out its first IDs again.
+pub fn main(
+    input: Stdin,
+    output: Stdout,
+    errors: Stderr,
+    c: Clock,
+) -> Result[(), maelstrom_stdio.Error] waits {
+    maelstrom_stdio.run(input, output, errors, c, glomers.ids.program(), glomers.ids.new("again"))
+}

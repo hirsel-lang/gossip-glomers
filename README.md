@@ -8,7 +8,7 @@ Each algorithm is written once and runs in three places:
 
 - **As real processes** that Maelstrom starts, loads, partitions and judges.
 - **In a simulator** that replays a seed exactly. When a message gets lost, you can read every decision that followed and see which property failed.
-- **In a page** where two clusters of 25 nodes get the same faults. You can cut the network, drop a message, pause and go back in time.
+- **In a page** with a tab for each challenge. It runs the real node programs, shows their messages as they travel and sets a protocol that fails next to the one that repairs it. A separate tab simulates 25-node clusters that you can rewind.
 
 ## Where to go
 
@@ -24,8 +24,9 @@ Each algorithm is written once and runs in three places:
 | `packages/maelstrom_stdio`, `packages/maelstrom_sim` | Run a program as a process, or as a simulated cluster. |
 | `packages/glomers` | The solutions. |
 | `packages/checks` | Rules for histories that are stricter than Maelstrom's checkers. |
-| `nodes` | One executable per solution, including three that are too weak on purpose. |
+| `packages/live` | What the page and its server tell each other. |
+| `nodes` | One executable per solution, including some that are too weak on purpose. |
 | `laws` | Simulator tests. |
-| `playground` | The page. |
+| `playground` | The page. `tools/live` serves it and runs its nodes. |
 | `proofs` | A TLA+ model and Lean proofs. |
 | `tools` | Setup, the stage runner, replay and profiling input. |

@@ -1,0 +1,497 @@
+// What one lane's clients asked and learned, and what that says about the
+// nodes. The rules are those of `checks`; the wording is for the page.
+
+pub type Op: key + send =
+    Init
+    | Topology
+    | Echo(String)
+    | Generate
+    | Send(i64)
+    | Values
+    | Add(i64)
+    | Total
+    | Append(i64)
+    | Poll
+    /// Writes key 1 twice in one transaction.
+    | Twice(i64, i64)
+    | Look
+
+pub type Book: send {
+    which: live.catalogue.Which,
+    nodes: u64,
+    /// Answers that count towards a good verdict.
+    answers: u64,
+    wrong: Option[String],
+    ids: Map[String, ()],
+    given: List[u64],
+    /// Values, sums and messages whose requests were confirmed.
+    confirmed: List[i64],
+    held: List[Option[List[i64]]],
+    offsets: Map[u64, i64],
+    replaced: Map[i64, i64],
+    txns: List[checks.txn.Txn]
+}
+
+fn blank[T](n: u64) -> List[Option[T]] {
+    let mut out: List[Option[T]] = list.new()
+    for _ in 0 .. n {
+        list.push(mut out, None)
+    }
+    out
+}
+
+pub fn new(which: live.catalogue.Which, nodes: u64) -> Book {
+    let mut given: List[u64] = list.new()
+    for _ in 0 .. nodes {
+        list.push(mut given, 0)
+    }
+    Book(
+        which,
+        nodes,
+        answers: 0,
+        wrong: None,
+        ids: map.new(),
+        given: take given,
+        confirmed: list.new(),
+        held: blank(nodes),
+        offsets: map.new(),
+        replaced: map.new(),
+        txns: list.new(),
+    )
+}
+
+fn log_key() -> String {
+    "k1"
+}
+
+/// The members a request's body adds to its `msg_id`.
+pub fn request(op: Op) -> String {
+    match op {
+        Init | Topology => fail("book: the cluster writes these"),
+        Echo(text) => "\"type\":\"echo\",\"echo\":\"\(text)\"",
+        Generate => "\"type\":\"generate\"",
+        Send(value) => "\"type\":\"broadcast\",\"message\":\(value)",
+        Values | Total => "\"type\":\"read\"",
+        Add(delta) => "\"type\":\"add\",\"delta\":\(delta)",
+        Append(value) => "\"type\":\"send\",\"key\":\"\(log_key())\",\"msg\":\(value)",
+        Poll => "\"type\":\"poll\",\"offsets\":{\"\(log_key())\":0}",
+        Twice(a, b) => "\"type\":\"txn\",\"txn\":[[\"w\",1,\(a)],[\"w\",1,\(b)]]",
+        Look => "\"type\":\"txn\",\"txn\":[[\"r\",1,null]]",
+    }
+}
+
+pub fn told(op: Op) -> String {
+    match op {
+        Init => "init",
+        Topology => "topology",
+        Echo(text) => "echo \(text)",
+        Generate => "new ID",
+        Send(value) => "send \(value)",
+        Values | Total | Look => "read",
+        Add(delta) => "add \(delta)",
+        Append(value) => "append \(value)",
+        Poll => "read the log",
+        Twice(a, b) => "write \(a), then \(b)",
+    }
+}
+
+fn integers(x: std.json.Json) -> List[i64] {
+    let mut out: List[i64] = list.new()
+    for i in 0 .. option.unwrap_or(std.json.array_len(x), 0) {
+        if let Some(item) = std.json.array_get(x, i) {
+            if let Some(n) = std.json.as_i64(item) {
+                list.push(mut out, n)
+            }
+        }
+    }
+    out
+}
+
+pub fn joined(xs: List[i64], most: u64) -> String {
+    if list.len(xs) > most {
+        return "\(list.len(xs)) values"
+    }
+    let mut out = ""
+    for i in 0 .. list.len(xs) {
+        if i > 0 {
+            string.push(mut out, " ")
+        }
+        string.push(mut out, "\(xs[i])")
+    }
+    out
+}
+
+fn blame(mut b: Book, take why: String) {
+    if option.is_none(b.wrong) {
+        b.wrong = Some(take why)
+    }
+}
+
+/// Every node must show the same message at an offset.
+fn place(mut b: Book, offset: u64, message: i64) {
+    let known: Option[i64] = option.copied(map.get(b.offsets, offset))
+    match known {
+        Some(
+            other,
+        ) if other
+            != message => blame(
+            mut b, "Offset \(offset) is message \(order.min(other, message)) on one node and \(order.max(other, message)) on the other.",
+        ),
+        _ => {
+            let _ = map.insert(mut b.offsets, offset, message)
+        },
+    }
+}
+
+fn poll(mut b: Book, node: u64, body: std.json.Json) -> Option[List[i64]] {
+    let msgs = std.json.field(body, "msgs")?
+    let mut seen: List[i64] = list.new()
+    if let Some(run) = std.json.field(msgs, log_key()) {
+        for i in 0 .. option.unwrap_or(std.json.array_len(run), 0) {
+            let pair = std.json.array_get(run, i)?
+            let offset = std.json.as_u64(std.json.array_get(pair, 0)?)?
+            let message = std.json.as_i64(std.json.array_get(pair, 1)?)?
+            place(mut b, offset, message)
+            list.push(mut seen, message)
+        }
+    }
+    b.held[node] = Some(clone(seen))
+    Some(take seen)
+}
+
+fn looked(mut b: Book, node: u64, body: std.json.Json) -> Option[String] {
+    let op = std.json.array_get(std.json.field(body, "txn")?, 0)?
+    let found = std.json.as_i64(std.json.array_get(op, 2)?)
+    b.answers += 1
+    list.push(
+        mut b.txns,
+        checks.txn.Txn(
+            ops: [checks.txn.Access(writes: false, key: 1, value: found)],
+            outcome: Committed,
+        ),
+    )
+    let Some(value) = found else {
+        return Some("nothing")
+    }
+    let mut one: List[i64] = list.new()
+    list.push(mut one, value)
+    b.held[node] = Some(take one)
+    let later: Option[i64] = option.copied(map.get(b.replaced, value))
+    if let Some(last) = later {
+        blame(
+            mut b, "n\(node) read \(value). Its transaction had already replaced that with \(last).",
+        )
+    }
+    Some("\(value)")
+}
+
+/// Notes what a client is about to ask.
+pub fn ask(mut b: Book, op: Op) {
+    match op {
+        // What was read before no longer says anything about the total.
+        Add(_) | Append(_) => {
+            b.held = blank(b.nodes)
+        },
+        Twice(first, last) => {
+            let _ = map.insert(mut b.replaced, first, last)
+        },
+        _ => (),
+    }
+}
+
+/// Takes in an answer. Returns what to show for it, or `None` when it is not
+/// an answer this operation can have.
+pub fn answer(mut b: Book, node: u64, op: Op, body: std.json.Json) -> Option[String] {
+    if let Ok(why) = std.json.text_field(body, "text") {
+        return Some("refused: \(why)")
+    }
+    match op {
+        Init | Topology => Some(""),
+        Echo(text) => {
+            let back = result.ok(std.json.text_field(body, "echo"))?
+            if back != text {
+                blame(mut b, "\"\(text)\" came back as \"\(back)\".")
+            }
+            b.answers += 1
+            Some(take back)
+        },
+        Generate => {
+            let id = result.ok(std.json.text_field(body, "id"))?
+            if option.is_some(map.get(b.ids, id)) {
+                blame(mut b, "The ID \(id) was handed out twice.")
+            }
+            map.insert(mut b.ids, clone(id), ())
+            b.answers += 1
+            b.given[node] += 1
+            Some(take id)
+        },
+        Send(value) | Add(value) => {
+            list.push(mut b.confirmed, value)
+            Some("ok")
+        },
+        Values => {
+            b.held[node] = Some(integers(std.json.field(body, "messages")?))
+            Some("")
+        },
+        Total => {
+            let sum = std.json.as_i64(std.json.field(body, "value")?)?
+            let mut one: List[i64] = list.new()
+            list.push(mut one, sum)
+            b.held[node] = Some(take one)
+            Some("\(sum)")
+        },
+        Append(value) => {
+            let offset = std.json.as_u64(std.json.field(body, "offset")?)?
+            place(mut b, offset, value)
+            list.push(mut b.confirmed, value)
+            Some("offset \(offset)")
+        },
+        Poll => {
+            let seen = poll(mut b, node, body)?
+            Some(
+                if list.is_empty(seen) {
+                    "nothing"
+                } else {
+                    joined(seen, 8)
+                },
+            )
+        },
+        Twice(first, last) => {
+            list.push(
+                mut b.txns,
+                checks.txn.Txn(
+                    ops: [
+                        checks.txn.Access(writes: true, key: 1, value: Some(first)),
+                        checks.txn.Access(writes: true, key: 1, value: Some(last)),
+                    ],
+                    outcome: Committed,
+                ),
+            )
+            Some("committed")
+        },
+        Look => looked(mut b, node, body),
+    }
+}
+
+/// A node's process ended, and with it what clients read there.
+pub fn forget(mut b: Book, node: u64) {
+    b.held[node] = None
+}
+
+/// What to write beside a node, and how full to draw it.
+pub fn holds(b: Book, node: u64) -> (String, live.scene.Fill) {
+    let seen = b.held[node]
+    match b.which {
+        Echo => ("", Nothing),
+        Ids => match b.given[node] {
+            0 => ("", Nothing),
+            1 => ("1 ID", Everything),
+            n => ("\(n) IDs", Everything),
+        },
+        Broadcast | Spread => match seen {
+            Some(values) if !list.is_empty(values) => {
+                let text = if let Spread = b.which {
+                    "\(list.len(values))"
+                } else {
+                    joined(values, 6)
+                }
+                let mut whole = true
+                for v in b.confirmed {
+                    whole = whole && list.contains(values, v)
+                }
+                (
+                    take text,
+                    if whole {
+                        Everything
+                    } else {
+                        Part
+                    },
+                )
+            },
+            _ => ("", Nothing),
+        },
+        Counter | Txn => match seen {
+            Some(one) => ("reads \(one[0])", Everything),
+            None => ("", Nothing),
+        },
+        Log => match seen {
+            Some(messages) if list.is_empty(messages) => ("empty", Nothing),
+            Some(messages) => (joined(messages, 6), Everything),
+            None => ("", Nothing),
+        },
+    }
+}
+
+fn names(nodes: List[u64]) -> String {
+    let n = list.len(nodes)
+    if n > 5 {
+        return "\(n) nodes"
+    }
+    let mut out = ""
+    for i in 0 .. n {
+        if i > 0 {
+            string.push(
+                mut out,
+                if i + 1 == n {
+                    " and "
+                } else {
+                    ", "
+                },
+            )
+        }
+        string.push(mut out, "n\(nodes[i])")
+    }
+    out
+}
+
+fn plural(n: u64, one: String) -> String {
+    if n == 1 {
+        "1 \(one)"
+    } else {
+        "\(n) \(one)s"
+    }
+}
+
+/// The nodes whose last read lacks a confirmed value.
+fn behind(b: Book) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    for node in 0 .. b.nodes {
+        let mut last: List[checks.broadcast.Read] = list.new()
+        if let Some(values) = b.held[node] {
+            list.push(mut last, checks.broadcast.Read(node: 0, values: clone(values)))
+        }
+        if !list.is_empty(checks.broadcast.finals(b.confirmed, 1, last)) {
+            list.push(mut out, node)
+        }
+    }
+    out
+}
+
+fn spread(b: Book, quiet: bool, cut: bool, between: u64) -> Option[(live.scene.Tone, String)] {
+    let values = list.len(b.confirmed)
+    if values == 0 {
+        return None
+    }
+    let late = behind(b)
+    if !list.is_empty(late) {
+        let who = names(late)
+        let lack = if list.len(late) == 1 {
+            "lacks"
+        } else {
+            "lack"
+        }
+        if quiet && !cut {
+            return Some((Bad, "\(who) \(lack) a value, and nobody will send it again."))
+        }
+        return Some((Waiting, "\(who) still \(lack) a value."))
+    }
+    let whole = "All \(b.nodes) nodes hold \(plural(values, "value"))."
+    if let Spread = b.which {
+        let tenths = (between * 10 + values / 2) / values
+        return Some((
+            Good, "\(whole) \(tenths / 10).\(tenths % 10) messages between nodes for each value.",
+        ))
+    }
+    Some((Good, take whole))
+}
+
+fn sums(b: Book) -> List[(u64, i64)] {
+    let mut out: List[(u64, i64)] = list.new()
+    for node in 0 .. b.nodes {
+        if let Some(one) = b.held[node] {
+            list.push(mut out, (node, one[0]))
+        }
+    }
+    out
+}
+
+fn counted(b: Book) -> Option[(live.scene.Tone, String)] {
+    let mut sum: i64 = 0
+    for x in b.confirmed {
+        sum += x
+    }
+    let last = sums(b)
+    if list.is_empty(b.confirmed) {
+        return None
+    }
+    if list.len(last) < b.nodes {
+        return Some((Waiting, "\(sum) added. Read every node to compare."))
+    }
+    if list.is_empty(checks.counter.finals(sum, [], b.nodes, last)) {
+        return Some((Good, "\(sum) added, and every node reads \(sum)."))
+    }
+    let mut said = ""
+    for i in 0 .. list.len(last) {
+        if i > 0 {
+            string.push(
+                mut said,
+                if i + 1 == list.len(last) {
+                    " and "
+                } else {
+                    ", "
+                },
+            )
+        }
+        string.push(mut said, "\(last[i].1)")
+    }
+    Some((Bad, "\(sum) was added, but the nodes read \(said)."))
+}
+
+fn logged(b: Book) -> Option[(live.scene.Tone, String)] {
+    let n = list.len(b.confirmed)
+    if n == 0 {
+        return None
+    }
+    let mut unread = false
+    for node in 0 .. b.nodes {
+        match b.held[node] {
+            Some(messages) => for m in b.confirmed {
+                if !list.contains(messages, m) {
+                    return Some((Bad, "n\(node) does not show message \(m)."))
+                }
+            },
+            None => {
+                unread = true
+            },
+        }
+    }
+    Some(
+        if unread {
+            (Waiting, "\(plural(n, "message")) appended. Read both nodes to compare.")
+        } else {
+            (Good, "Both nodes show the same \(plural(n, "message")).")
+        },
+    )
+}
+
+/// `quiet` means that nothing is under way in the lane.
+pub fn verdict(b: Book, quiet: bool, cut: bool, between: u64) -> Option[(live.scene.Tone, String)] {
+    if let Some(why) = b.wrong {
+        return Some((Bad, clone(why)))
+    }
+    match b.which {
+        Echo => if b.answers == 0 {
+            None
+        } else {
+            Some((Good, "\(plural(b.answers, "message")) came back unchanged."))
+        },
+        Ids => match b.answers {
+            0 => None,
+            1 => Some((Good, "1 ID so far.")),
+            n => Some((Good, "\(n) IDs, all different.")),
+        },
+        Broadcast | Spread => spread(b, quiet, cut, between),
+        Counter => counted(b),
+        Log => logged(b),
+        Txn => {
+            let problems = checks.txn.judge(b.txns, true)
+            if quiet && !list.is_empty(problems) {
+                Some((Bad, clone(problems[0])))
+            } else if b.answers == 0 {
+                None
+            } else {
+                Some((Good, "\(plural(b.answers, "read")), and each saw only finished writes."))
+            }
+        },
+    }
+}

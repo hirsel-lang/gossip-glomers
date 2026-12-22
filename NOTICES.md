@@ -16,9 +16,11 @@ It is built on [Jepsen](https://github.com/jepsen-io/jepsen) and checks transact
 
 ## Fonts
 
-The playground includes Liberation Sans as `playground/fonts/text.ttf` and `playground/fonts/bold.ttf`.
+The playground includes parts of two font families, both under the SIL Open Font License 1.1:
 
-> Digitized data copyright (c) 2010 Google Corporation with Reserved Font Arimo, Tinos and Cousine.
-> Copyright (c) 2012 Red Hat, Inc. with Reserved Font Name Liberation.
+- Geist, as `playground/fonts/text.ttf` and `playground/fonts/bold.ttf`. Copyright 2024 The Geist Project Authors. [Licence](playground/fonts/LICENSE-geist).
+- JetBrains Mono, as `playground/fonts/mono.ttf`. Copyright 2020 The JetBrains Mono Project Authors. [Licence](playground/fonts/LICENSE-jetbrains-mono).
 
-They are licensed under the SIL Open Font License 1.1. The full text is in [`playground/fonts/LICENSE`](playground/fonts/LICENSE).
+## Hirsel artwork
+
+The logo and icon in `playground/brand` come from Hirsel's brand files, under the [MIT License](playground/brand/LICENSE).

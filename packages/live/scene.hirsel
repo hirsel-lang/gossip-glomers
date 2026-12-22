@@ -1,0 +1,189 @@
+// What is known about a challenge's running nodes at one moment, and the
+// events that change it. The server and the page apply the same events, so a
+// viewer who joins late sees what everyone else sees.
+
+pub type Place: codec + plain + key + send = Node(u32) | Store | You
+
+/// A message on its way. `label` is a few words, `body` the JSON it carries.
+pub type Hop: codec + key + send {
+    from: Place,
+    to: Place,
+    sent_ms: u64,
+    due_ms: u64,
+    label: String,
+    body: String
+}
+
+pub type Fate: codec + plain + key + send = Arrived | Cutoff | Dropped
+
+pub type Tone: codec + plain + key + send = Waiting | Good | Bad
+
+/// How much of what it should hold a node holds.
+pub type Fill: codec + plain + key + send = Nothing | Part | Everything
+
+pub type Event: codec + key + send =
+    Began
+    | Up(lane: u32, node: u32)
+    | Down(lane: u32, node: u32)
+    | Sent(lane: u32, id: u64, hop: Hop)
+    | Ended(lane: u32, id: u64, fate: Fate)
+    | Divided
+    | Healed
+    | Holds(lane: u32, node: u32, text: String, fill: Fill)
+    | Asked(lane: u32, op: u64, node: u32, text: String)
+    | Answered(lane: u32, op: u64, text: String)
+    | Said(lane: u32, tone: Tone, text: String)
+    | Told(String)
+
+pub type Stamped: codec + key + send {
+    at_ms: u64,
+    what: Event
+}
+
+pub type NodeSeen: codec + send {
+    up: bool,
+    text: String,
+    fill: Fill
+}
+
+pub type Past: codec + send {
+    at_ms: u64,
+    hop: Hop,
+    fate: Fate
+}
+
+pub type Operation: codec + send {
+    id: u64,
+    node: u32,
+    asked_ms: u64,
+    text: String,
+    /// When the answer came, and what it was.
+    answer: Option[(u64, String)]
+}
+
+pub type LaneSeen: codec + send {
+    nodes: List[NodeSeen],
+    flight: Map[u64, Hop],
+    /// Messages between nodes since the start.
+    between: u64,
+    past: List[Past],
+    operations: List[Operation],
+    verdict: Option[(Tone, String)]
+}
+
+pub type Scene: codec + send {
+    which: catalogue.Which,
+    cut: bool,
+    told: String,
+    lanes: List[LaneSeen]
+}
+
+/// Server to page.
+pub type News: codec + send =
+    Welcome(now_ms: u64, scene: Scene)
+    | Batch(now_ms: u64, events: List[Stamped])
+
+/// Page to server.
+pub type Ask: codec + plain + key + send = Watch(catalogue.Which) | Do(catalogue.Deed)
+
+/// Messages and operations a scene remembers for its lists.
+pub const REMEMBERED: u64 = 12
+
+pub fn new(which: catalogue.Which) -> Scene {
+    let spec = catalogue.spec(which)
+    let mut lanes: List[LaneSeen] = list.new()
+    for _ in spec.lanes {
+        let mut nodes: List[NodeSeen] = list.new()
+        for _ in 0 .. spec.nodes {
+            list.push(mut nodes, NodeSeen(up: false, text: "", fill: Nothing))
+        }
+        list.push(
+            mut lanes,
+            LaneSeen(
+                nodes: take nodes,
+                flight: map.new(),
+                between: 0,
+                past: list.new(),
+                operations: list.new(),
+                verdict: None,
+            ),
+        )
+    }
+    Scene(which, cut: false, told: "", lanes: take lanes)
+}
+
+pub fn between_nodes(h: Hop) -> bool noalloc {
+    match (h.from, h.to) {
+        (Node(_), Node(_)) => true,
+        _ => false,
+    }
+}
+
+fn remember[T: send](mut xs: List[T], take x: T) {
+    if list.len(xs) >= REMEMBERED {
+        let _ = list.remove(mut xs, 0)
+    }
+    list.push(mut xs, take x)
+}
+
+pub fn fold(mut s: Scene, at_ms: u64, what: Event) {
+    match what {
+        Began => {
+            s = new(s.which)
+        },
+        Divided => {
+            s.cut = true
+        },
+        Healed => {
+            s.cut = false
+        },
+        Told(text) => {
+            s.told = clone(text)
+        },
+        Up(lane, node) => {
+            s.lanes[int.widen(lane)].nodes[int.widen(node)].up = true
+        },
+        Down(lane, node) => {
+            s.lanes[int.widen(lane)].nodes[
+                int.widen(node)
+            ] = NodeSeen(up: false, text: "", fill: Nothing)
+        },
+        Holds(lane, node, text, fill) => {
+            s.lanes[int.widen(lane)].nodes[int.widen(node)].text = clone(text)
+            s.lanes[int.widen(lane)].nodes[int.widen(node)].fill = fill
+        },
+        Sent(lane, id, hop) => {
+            let l: u64 = int.widen(lane)
+            if between_nodes(hop) {
+                s.lanes[l].between += 1
+            }
+            map.insert(mut s.lanes[l].flight, id, clone(hop))
+        },
+        Ended(lane, id, fate) => {
+            let l: u64 = int.widen(lane)
+            if let Some(take hop) = map.remove(mut s.lanes[l].flight, id) {
+                remember(mut s.lanes[l].past, Past(at_ms, hop: take hop, fate))
+            }
+        },
+        Asked(
+            lane,
+            op,
+            node,
+            text,
+        ) => remember(
+            mut s.lanes[int.widen(lane)].operations,
+            Operation(id: op, node, asked_ms: at_ms, text: clone(text), answer: None),
+        ),
+        Answered(lane, op, text) => {
+            let l: u64 = int.widen(lane)
+            for i in 0 .. list.len(s.lanes[l].operations) {
+                if s.lanes[l].operations[i].id == op {
+                    s.lanes[l].operations[i].answer = Some((at_ms, clone(text)))
+                }
+            }
+        },
+        Said(lane, tone, text) => {
+            s.lanes[int.widen(lane)].verdict = Some((tone, clone(text)))
+        },
+    }
+}

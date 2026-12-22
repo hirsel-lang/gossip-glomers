@@ -1,0 +1,26 @@
+/// Everything a person can do on the page.
+pub type Msg: plain =
+    Tab(u64)
+    | Nothing
+    /// The live nodes.
+    | Do(live.catalogue.Deed)
+    | Speed(u64)
+    | Hold
+    | Onward
+    | Latest
+    /// The simulator.
+    | Send(u32)
+    | Pick(u32, u32)
+    | DropIt(u32)
+    | DelayIt(u32)
+    | Play
+    | StepOn
+    | StepBack
+    | Slower
+    | Split
+    | Isolate
+    | Heal
+    | Again
+    | Reseed
+
+pub type El = ui_core.vnode.Element[Msg]

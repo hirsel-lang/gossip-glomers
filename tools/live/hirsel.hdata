@@ -1,0 +1,23 @@
+pkg_v1.Package(
+    name: "local/playground_server",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("book.hirsel", "book"),
+        ("cluster.hirsel", "cluster"),
+        ("files.hirsel", "files"),
+        ("main.hirsel", "main"),
+        ("runner.hirsel", "runner"),
+        ("session.hirsel", "session"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("live", Path(package: "local/live", major: 0, path: "../../packages/live", authority: [])),
+        ("checks", Path(package: "local/checks", major: 0, path: "../../packages/checks", authority: [])),
+        ("maelstrom", Path(package: "local/maelstrom", major: 0, path: "../../packages/maelstrom", authority: [])),
+        ("maelstrom_sim", Path(package: "local/maelstrom_sim", major: 0, path: "../../packages/maelstrom_sim", authority: [])),
+    ],
+    program: Some(Program(module: Some("main"))),
+    build: Some(Build(root_limit: Some(2147483648))),
+)

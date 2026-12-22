@@ -1,0 +1,844 @@
+// The live page: a challenge's running nodes, what they send each other, and
+// the controls that act on them.
+
+type Color = ui_core.geom.Color
+
+pub type Controls {
+    which: live.catalogue.Which,
+    tape: live.tape.Tape,
+    connected: bool,
+    wall_ms: f64,
+    speed: ui_widgets.choice.Choice
+}
+
+pub const SCRUB: String = "past"
+
+pub const SPEED: String = "speed"
+
+/// How far back the slider reaches.
+const REACH_MS: f64 = 60000.0
+
+/// How long the place where a message was lost stays marked.
+const MARKED_MS: f64 = 900.0
+
+pub fn speeds() -> List[ui_widgets.choice.ChoiceOption] {
+    [
+        ui_widgets.choice.choice_option("Full speed", false),
+        ui_widgets.choice.choice_option("Quarter", false),
+        ui_widgets.choice.choice_option("1/20", false),
+    ]
+}
+
+pub fn slowness(i: u64) -> u64 noalloc {
+    match i {
+        0 => 1,
+        1 => 4,
+        _ => 20,
+    }
+}
+
+fn single(x: f64) -> f32 noalloc {
+    float.narrow(x)
+}
+
+fn whole(x: f64) -> u64 {
+    let n: Result[u64, FloatError] = float.to_int(float.round(std.float.max(x, 0.0)))
+    result.unwrap_or(n, 0)
+}
+
+/// The stretch the slider covers.
+fn reach(c: Controls) -> (f64, f64) {
+    let edge = live.tape.edge_ms(c.tape, c.wall_ms)
+    let first = std.float.max(live.tape.first_ms(c.tape), edge - REACH_MS)
+    // The right end is always now. A short recording fills only the end.
+    (std.float.min(first, edge - 5000.0), edge)
+}
+
+/// The moment at `part` of the slider.
+pub fn moment(c: Controls, part: f32) -> f64 {
+    let (first, last) = reach(c)
+    let p: f64 = float.widen(part)
+    std.float.max(first + (last - first) * p, live.tape.first_ms(c.tape))
+}
+
+fn recent(p: live.scene.Past, now: f64) -> bool noalloc {
+    let ended: f64 = float.from_int(p.at_ms)
+    p.fate != Arrived && now >= ended && now - ended < MARKED_MS
+}
+
+/// Whether a mark still has to go away.
+pub fn fading(c: Controls) -> bool {
+    for lane in live.tape.shown(c.tape).lanes {
+        for p in lane.past {
+            if recent(p, live.tape.at_ms(c.tape)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Where things stand in a drawing `w` by `h`.
+fn spot(which: live.catalogue.Which, lane: u64, p: live.scene.Place, w: f32, h: f32) -> (f32, f32) {
+    let (x, y): (f32, f32) = match (which, p) {
+        (Spread, Node(i)) => {
+            let (x, y) = look.place(lane == 1, int.widen(i))
+            return (w / 2.0 + (x - 0.5) * h, y * h)
+        },
+        (Spread, _) => (0.0, 1.0),
+        (Broadcast, Node(i)) => match i {
+            0 => (0.58, 0.13),
+            1 => (0.88, 0.38),
+            2 => (0.77, 0.8),
+            3 => (0.39, 0.8),
+            _ => (0.28, 0.38),
+        },
+        (Echo, Node(_)) => (0.75, 0.45),
+        (Ids, Node(i)) => (0.72, 0.17 + 0.31 * look.real(int.widen(i))),
+        (Counter, Node(i)) => (0.46, 0.17 + 0.31 * look.real(int.widen(i))),
+        (Log, Node(i)) => (0.46, 0.24 + 0.46 * look.real(int.widen(i))),
+        (Txn, Node(i)) => (0.68, 0.24 + 0.46 * look.real(int.widen(i))),
+        (_, Store) => (0.87, 0.47),
+        (_, You) => (0.08, 0.47),
+    }
+    (x * w, y * h)
+}
+
+fn severed(
+    s: live.scene.Scene,
+    near: List[bool],
+    a: live.scene.Place,
+    b: live.scene.Place,
+) -> bool {
+    match (a, b) {
+        (Node(i), Node(j)) => s.cut && near[int.widen(i)] != near[int.widen(j)],
+        _ => false,
+    }
+}
+
+fn called(p: live.scene.Place, spec: live.catalogue.Spec) -> String {
+    match p {
+        Node(i) => "n\(i)",
+        Store => option.unwrap_or(clone(spec.service), "store"),
+        You => "you",
+    }
+}
+
+fn node_view(
+    l: look.Look,
+    spec: live.catalogue.Spec,
+    lane: u64,
+    i: u64,
+    n: live.scene.NodeSeen,
+    x: f32,
+    y: f32,
+    size: f32,
+) -> List[msg.El] {
+    let small = spec.nodes > 5
+    let everything = n.up && n.fill == Everything
+    let ink = if everything {
+        l.th.on_accent
+    } else if n.up {
+        l.th.text
+    } else {
+        l.mute
+    }
+    let face = if small && !string.is_empty(n.text) {
+        clone(n.text)
+    } else if small {
+        ""
+    } else {
+        "n\(i)"
+    }
+    let fill = if everything {
+        l.th.accent
+    } else if n.up && n.fill == Part {
+        l.th.surface_raised
+    } else {
+        l.th.surface_lifted
+    }
+    let edge: ui_core.style.StyleOp = if n.up {
+        Border(
+            width: 1.5,
+            color: if n.fill == Nothing {
+                l.thread
+            } else {
+                l.th.accent
+            },
+        )
+    } else {
+        DashedBorder(width: 1.5, dash: 4.0, gap: 4.0, color: l.mute)
+    }
+    let holds = if string.is_empty(n.text) {
+        ""
+    } else {
+        ". It holds \(n.text)"
+    }
+    let mut out: List[
+        msg.El,
+    ] = [
+        look.around(
+            ui_core.vnode.key_indexed("spot\(lane)", i),
+            x,
+            y,
+            size,
+            size,
+            ui_core.vnode.named(
+                ui_core.vnode.pressable(
+                    ui_core.vnode.key_indexed("live\(lane)", i),
+                    [
+                        W(size),
+                        H(size),
+                        Radius(size / 2.0),
+                        Bg(fill),
+                        edge,
+                        Row,
+                        AlignItems(AlignCenter),
+                        JustifyContent(JustifyCenter),
+                        HitSlop(
+                            x: look.greater((44.0 - size) / 2.0, 0.0),
+                            y: look.greater((44.0 - size) / 2.0, 0.0),
+                        ),
+                        Cursor(CursorPointer),
+                    ],
+                    [Border(width: 2.5, color: l.th.accent)],
+                    [Bg(l.th.pressed)],
+                    Some(Do(Tap(int.truncate(i)))),
+                    [
+                        ui_core.vnode.text_v(
+                            take face,
+                            [
+                                FontSize(
+                                    if small {
+                                        size * 0.42
+                                    } else {
+                                        14.0
+                                    },
+                                ),
+                                FontId(l.bold),
+                                TextColor(ink),
+                                NoPointer,
+                            ],
+                        ),
+                    ],
+                ), "n\(i), \(spec.lanes[lane].title)\(holds). Press to \(spec.tap)",
+            ),
+        ),
+    ]
+    if !small {
+        let below = if n.up {
+            clone(n.text)
+        } else {
+            "stopped"
+        }
+        list.push(
+            mut out,
+            look.around(
+                ui_core.vnode.key_indexed("holds\(lane)", i),
+                x,
+                y + size / 2.0 + 11.0,
+                130.0,
+                16.0,
+                ui_core.vnode.text_keyed(
+                    ui_core.vnode.key_indexed("text\(lane)", i),
+                    take below,
+                    [
+                        FontSize(12.0),
+                        FontId(l.th.font_mono),
+                        TextColor(l.th.text_muted),
+                        NoWrap,
+                        NoPointer,
+                    ],
+                ),
+            ),
+        )
+    }
+    out
+}
+
+fn tag(l: look.Look, key: u64, x: f32, y: f32, take s: String, color: Color) -> msg.El {
+    look.around(
+        key,
+        x,
+        y - 15.0,
+        10.0,
+        16.0,
+        ui_core.vnode.box_v(
+            [PadXY(x: 3.0, y: 0.0), Bg(l.th.bg), NoPointer, Shrink(0.0)],
+            [
+                ui_core.vnode.text_v(
+                    take s,
+                    [FontSize(11.0), FontId(l.th.font_mono), TextColor(color), NoWrap],
+                ),
+            ],
+        ),
+    )
+}
+
+fn picture(
+    l: look.Look,
+    c: Controls,
+    spec: live.catalogue.Spec,
+    lane: u64,
+    w: f32,
+    h: f32,
+) -> msg.El {
+    let s = live.tape.shown(c.tape)
+    let seen = s.lanes[lane]
+    let now = live.tape.at_ms(c.tape)
+    let many = spec.nodes > 5
+    let size: f32 = if many {
+        look.greater(h * 0.075, 24.0)
+    } else {
+        44.0
+    }
+    let mut kids: List[msg.El] = list.new()
+    let mut pairs: List[(live.scene.Place, live.scene.Place)] = list.new()
+    for (a, b) in spec.links[lane] {
+        list.push(mut pairs, (Node(int.truncate(a)), Node(int.truncate(b))))
+    }
+    for i in 0 .. spec.nodes {
+        if spec.nodes <= 3 {
+            list.push(mut pairs, (You, Node(int.truncate(i))))
+        }
+        if option.is_some(spec.service) {
+            list.push(mut pairs, (Node(int.truncate(i)), Store))
+        }
+    }
+    for i in 0 .. list.len(pairs) {
+        let (a, b) = pairs[i]
+        for take one in look.link(
+            l,
+            ui_core.vnode.key_indexed("link\(lane)", i),
+            spot(c.which, lane, a, w, h),
+            spot(c.which, lane, b, w, h),
+            severed(s, spec.near, a, b),
+        ) {
+            list.push(mut kids, take one)
+        }
+    }
+    for i in 0 .. spec.nodes {
+        let (x, y) = spot(c.which, lane, Node(int.truncate(i)), w, h)
+        for take one in node_view(l, spec, lane, i, seen.nodes[i], x, y, size) {
+            list.push(mut kids, take one)
+        }
+    }
+    if let Some(service) = spec.service {
+        let (x, y) = spot(c.which, lane, Store, w, h)
+        list.push(
+            mut kids,
+            look.around(
+                ui_core.vnode.key_indexed("store", lane),
+                x,
+                y,
+                68.0,
+                44.0,
+                ui_core.vnode.box_v(
+                    [
+                        W(68.0),
+                        H(44.0),
+                        Radius(l.th.radius_md),
+                        Bg(l.th.surface_alt),
+                        Border(width: 1.5, color: l.thread),
+                        Row,
+                        AlignItems(AlignCenter),
+                        JustifyContent(JustifyCenter),
+                    ],
+                    [look.mono(l, clone(service), 13.0, l.th.text)],
+                ),
+            ),
+        )
+    }
+    if !many {
+        let (x, y) = spot(c.which, lane, You, w, h)
+        list.push(
+            mut kids,
+            look.around(
+                ui_core.vnode.key_indexed("you", lane),
+                x,
+                y,
+                40.0,
+                20.0,
+                ui_core.vnode.box_v(
+                    [PadXY(x: 4.0, y: 0.0), Bg(l.th.bg)],
+                    [look.strong(l, "you", 14.0)],
+                ),
+            ),
+        )
+    }
+    for (id, hop) in seen.flight {
+        if many && !live.scene.between_nodes(hop) {
+            continue
+        }
+        let sent: f64 = float.from_int(hop.sent_ms)
+        let due: f64 = float.from_int(hop.due_ms)
+        let mut done = single(std.float.clamp(
+            (now - sent) / std.float.max(due - sent, 1.0),
+            0.0,
+            1.0,
+        ))
+        if severed(s, spec.near, hop.from, hop.to) {
+            done = look.lesser(done, 0.4)
+        }
+        let (
+            x,
+            y,
+        ) = look.along(spot(c.which, lane, hop.from, w, h), spot(c.which, lane, hop.to, w, h), done)
+        let color = if live.scene.between_nodes(hop) || hop.from == Store || hop.to == Store {
+            l.sky
+        } else {
+            l.th.text
+        }
+        let dot: f32 = if many {
+            8.0
+        } else {
+            10.0
+        }
+        list.push(
+            mut kids,
+            look.at(
+                ui_core.vnode.key_indexed("hop\(lane)", id),
+                x - dot / 2.0,
+                y - dot / 2.0,
+                ui_core.vnode.box_v(
+                    [W(dot), H(dot), Radius(dot / 2.0), Bg(color), NoPointer, SemHidden],
+                    [],
+                ),
+            ),
+        )
+        if !many {
+            list.push(
+                mut kids,
+                tag(l, ui_core.vnode.key_indexed("tag\(lane)", id), x, y, clone(hop.label), color),
+            )
+        }
+    }
+    for i in 0 .. list.len(seen.past) {
+        let p = seen.past[i]
+        if !recent(p, now) || (many && !live.scene.between_nodes(p.hop)) {
+            continue
+        }
+        let part: f32 = if p.fate == Cutoff {
+            0.4
+        } else {
+            0.85
+        }
+        let (
+            x,
+            y,
+        ) = look.along(
+            spot(c.which, lane, p.hop.from, w, h),
+            spot(c.which, lane, p.hop.to, w, h),
+            part,
+        )
+        list.push(mut kids, look.cross(l, ui_core.vnode.key_indexed("lost\(lane)", i), x, y))
+        if !many {
+            list.push(
+                mut kids,
+                tag(
+                    l,
+                    ui_core.vnode.key_indexed("lost tag\(lane)", i),
+                    x,
+                    y, "\(p.hop.label), lost",
+                    l.th.danger,
+                ),
+            )
+        }
+    }
+    ui_core.vnode.box_v([W(w), H(h), Shrink(0.0)], take kids)
+}
+
+/// The height two lanes keep for text, so that their drawings line up. In
+/// a narrow lane the text may take a second line.
+fn least(w: f32, narrow: f32) -> f32 noalloc {
+    if w < 520.0 {
+        narrow
+    } else {
+        52.0
+    }
+}
+
+fn verdict(l: look.Look, lane: u64, seen: live.scene.LaneSeen, w: f32) -> msg.El {
+    let (word, color, text) = match seen.verdict {
+        Some((Good, text)) => ("Holds", l.th.success, clone(text)),
+        Some((Bad, text)) => ("Broken", l.th.danger, clone(text)),
+        Some((Waiting, text)) => ("Not settled", l.mute, clone(text)),
+        None => ("Nothing asked yet", l.mute, ""),
+    }
+    ui_core.vnode.col(
+        [W(w), MinH(least(w, 76.0)), Gap(6.0)],
+        [
+            ui_core.vnode.row([], [ui_widgets.controls.badge(l.th, string.from(word), color)]),
+            ui_core.vnode.text_keyed(
+                ui_core.vnode.key_indexed("verdict", lane),
+                take text,
+                [
+                    FontSize(15.0),
+                    LineHeight(22.0),
+                    TextColor(l.th.text),
+                    FontId(l.th.font_ui),
+                    MaxW(w),
+                ],
+            ),
+        ],
+    )
+}
+
+fn table(l: look.Look, title: String, take lines: List[msg.El], rows: u64, w: f32) -> msg.El {
+    let mut kids: List[msg.El] = [look.words(l, string.from(title), 13.0, l.mute)]
+    for take one in take lines {
+        list.push(mut kids, take one)
+    }
+    ui_core.vnode.col([W(w), H(24.0 + 21.0 * look.real(rows)), Gap(3.0), Clip], take kids)
+}
+
+/// The last operations, newest first.
+fn operations(l: look.Look, seen: live.scene.LaneSeen, w: f32) -> msg.El {
+    let mut lines: List[msg.El] = list.new()
+    let mut i = list.len(seen.operations)
+    while i > 0 && list.len(lines) < 4 {
+        i -= 1
+        let op = seen.operations[i]
+        let (end, color) = match op.answer {
+            Some(
+                (when, text),
+            ) => ("\(text), \(int.saturating_sub(when, op.asked_ms)) ms", l.th.text),
+            None => ("no answer yet", l.mute),
+        }
+        list.push(
+            mut lines,
+            ui_core.vnode.row(
+                [W(w), Gap(10.0), H(18.0)],
+                [
+                    ui_core.vnode.box_v([W(24.0)], [look.mono(l, "n\(op.node)", 12.0, l.mute)]),
+                    ui_core.vnode.box_v(
+                        [W(w * 0.42 - 34.0), Clip],
+                        [look.mono(l, clone(op.text), 12.0, l.th.text)],
+                    ),
+                    ui_core.vnode.box_v(
+                        [W(w * 0.58 - 10.0), Clip],
+                        [look.mono(l, take end, 12.0, color)],
+                    ),
+                ],
+            ),
+        )
+    }
+    table(l, "What was asked, and the answers", take lines, 4, w)
+}
+
+/// The last messages to arrive or get lost, newest first.
+fn traffic(l: look.Look, seen: live.scene.LaneSeen, spec: live.catalogue.Spec, w: f32) -> msg.El {
+    let mut lines: List[msg.El] = list.new()
+    let mut i = list.len(seen.past)
+    while i > 0 && list.len(lines) < 5 {
+        i -= 1
+        let p = seen.past[i]
+        let route = "\(called(p.hop.from, spec)) → \(called(p.hop.to, spec))"
+        let (text, color) = if p.fate == Arrived {
+            (clone(p.hop.body), l.th.text)
+        } else {
+            ("lost: \(p.hop.body)", l.th.danger)
+        }
+        list.push(
+            mut lines,
+            ui_core.vnode.row(
+                [W(w), Gap(10.0), H(18.0)],
+                [
+                    ui_core.vnode.box_v([W(104.0), Clip], [look.mono(l, take route, 12.0, l.mute)]),
+                    ui_core.vnode.box_v(
+                        [W(w - 114.0), Clip],
+                        [look.mono(l, take text, 12.0, color)],
+                    ),
+                ],
+            ),
+        )
+    }
+    table(l, "Last messages, \(seen.between) between nodes so far", take lines, 5, w)
+}
+
+fn lane_view(
+    l: look.Look,
+    c: Controls,
+    spec: live.catalogue.Spec,
+    lane: u64,
+    w: f32,
+    h: f32,
+) -> msg.El {
+    let seen = live.tape.shown(c.tape).lanes[lane]
+    let one = spec.lanes[lane]
+    ui_core.vnode.col(
+        [W(w), Gap(14.0), Shrink(0.0)],
+        [
+            ui_core.vnode.col(
+                [Gap(4.0), MinH(least(w, 78.0))],
+                [
+                    ui_core.vnode.row(
+                        [
+                            W(w),
+                            Gap(12.0),
+                            Wrap,
+                            AlignItems(AlignCenter),
+                            JustifyContent(JustifyBetween),
+                        ],
+                        [
+                            look.heading(look.strong(l, clone(one.title), 19.0), 2),
+                            look.mono(l, "nodes/\(one.program)", 12.0, l.mute),
+                        ],
+                    ),
+                    ui_core.vnode.box_v(
+                        [W(w)],
+                        [look.words(l, clone(one.how), 14.0, l.th.text_muted)],
+                    ),
+                ],
+            ),
+            verdict(l, lane, seen, w),
+            picture(l, c, spec, lane, w, h),
+            look.rule(l, w),
+            operations(l, seen, w),
+            look.rule(l, w),
+            traffic(l, seen, spec, w),
+        ],
+    )
+}
+
+fn share(ms: f64, first: f64, last: f64) -> f32 noalloc {
+    single(std.float.clamp((ms - first) / (last - first), 0.0, 1.0))
+}
+
+fn slider(l: look.Look, c: Controls, w: f32) -> msg.El {
+    let (first, last) = reach(c)
+    let now = live.tape.at_ms(c.tape)
+    let here = w * share(now, first, last)
+    let mut kids: List[
+        msg.El,
+    ] = [look.rail("rail", w, l.th.border), look.rail("gone", here, l.th.accent)]
+    let events = live.tape.events(c.tape)
+    let mut n = 0u64
+    let mut i = list.len(events)
+    while i > 0 && n < 60 {
+        i -= 1
+        let e = events[i]
+        let ms: f64 = float.from_int(e.at_ms)
+        if ms < first {
+            break
+        }
+        let color = match e.what {
+            Asked(..) => l.sky,
+            Healed | Up(..) => l.th.success,
+            Divided | Down(..) | Ended(fate: Dropped, ..) => l.th.danger,
+            _ => continue,
+        }
+        n += 1
+        list.push(
+            mut kids,
+            look.at(
+                ui_core.vnode.key_indexed("mark", i),
+                w * share(ms, first, last) - 1.0,
+                16.0,
+                ui_core.vnode.box_v([W(2.0), H(12.0), Bg(color), NoPointer], []),
+            ),
+        )
+    }
+    list.push(mut kids, look.knob(l, here))
+    ui_core.vnode.described(
+        ui_core.vnode.keyed_box(
+            ui_core.vnode.key_str(SCRUB),
+            [
+                W(w),
+                H(44.0),
+                Draggable,
+                Cursor(CursorGrab),
+                SemRole(RoleSlider),
+                SemRange(now: here / w, min: 0.0, max: 1.0),
+            ],
+            take kids,
+        ),
+        "Look back",
+        standing(c),
+    )
+}
+
+/// Whether the picture shows the nodes now or a recording of them.
+fn standing(c: Controls) -> String {
+    if live.tape.is_live(c.tape) {
+        return "Live"
+    }
+    let behind = live.tape.edge_ms(c.tape, c.wall_ms) - live.tape.at_ms(c.tape)
+    let tenths = whole(behind / 100.0)
+    "Recording, \(tenths / 10).\(tenths % 10) s ago"
+}
+
+fn to_speed(i: u64) -> msg.Msg {
+    Speed(i)
+}
+
+fn playback(l: look.Look, c: Controls, w: f32) -> msg.El {
+    let going = live.tape.is_playing(c.tape)
+    let now = live.tape.is_live(c.tape)
+    // On a phone the standing has a line of its own, which it shares with
+    // the way back, so that nothing below moves when that appears.
+    let narrow = w < 520.0
+    let mut kids: List[msg.El] = [
+        ui_core.vnode.box_v(
+            [
+                MinW(
+                    if !narrow {
+                        190.0
+                    } else if now {
+                        w
+                    } else {
+                        w - 130.0
+                    },
+                ),
+                MinH(36.0),
+                JustifyContent(JustifyCenter),
+            ],
+            [
+                ui_core.vnode.text_keyed(
+                    ui_core.vnode.key_str("standing"),
+                    standing(c),
+                    [
+                        FontSize(14.0),
+                        FontId(l.bold),
+                        TextColor(
+                            if now {
+                                l.th.success
+                            } else {
+                                l.th.text
+                            },
+                        ),
+                    ],
+                ),
+            ],
+        ),
+    ]
+    if narrow && !now {
+        list.push(mut kids, look.control(l, "Back to now", Latest, false, 36.0))
+    }
+    list.push(
+        mut kids,
+        look.control(
+            l,
+            if going {
+                "Pause"
+            } else {
+                "Continue"
+            },
+            Hold,
+            false,
+            36.0,
+        ),
+    )
+    list.push(mut kids, look.control(l, "Next event", Onward, false, 36.0))
+    list.push(
+        mut kids,
+        ui_widgets.choice.segmented_view(
+            l.th,
+            ui_core.vnode.key_str(SPEED),
+            c.speed,
+            "Speed",
+            speeds(),
+            SPEED_WIDTH,
+            c.wall_ms,
+            to_speed,
+        ),
+    )
+    if !narrow && !now {
+        list.push(mut kids, look.control(l, "Back to now", Latest, false, 36.0))
+    }
+    ui_core.vnode.col(
+        [W(w), Gap(2.0)],
+        [
+            ui_core.vnode.row([W(w), Gap(10.0), Wrap, AlignItems(AlignCenter)], take kids),
+            slider(l, c, w),
+        ],
+    )
+}
+
+pub const SPEED_WIDTH: f32 = 252.0
+
+pub fn draw(l: look.Look, c: Controls, w: f32) -> msg.El {
+    let s = live.tape.shown(c.tape)
+    let spec = live.catalogue.spec(c.which)
+    let beside = w >= 760.0 && list.len(spec.lanes) == 2
+    let lane_w = if beside {
+        (w - 65.0) / 2.0
+    } else {
+        look.lesser(w, 560.0)
+    }
+    let lane_h = if spec.nodes > 5 {
+        look.lesser(lane_w, 440.0)
+    } else if spec.nodes == 1 {
+        170.0
+    } else {
+        look.greater(look.lesser(lane_w * 0.62, 320.0), 250.0)
+    }
+    let mut deeds: List[msg.El] = [look.control(l, spec.show, Do(Show), true, 44.0)]
+    for (name, deed) in spec.deeds {
+        list.push(mut deeds, look.control(l, name, Do(deed), false, 44.0))
+    }
+    let told = if !c.connected {
+        "Connecting to the machine that runs the nodes"
+    } else if string.is_empty(s.told) {
+        "Click a node to \(spec.tap), or press \(spec.show)."
+    } else {
+        clone(s.told)
+    }
+    let mut lanes: List[msg.El] = list.new()
+    for lane in 0 .. list.len(spec.lanes) {
+        if lane > 0 {
+            list.push(
+                mut lanes,
+                if beside {
+                    ui_core.vnode.box_v(
+                        [W(1.0), H(lane_h + 470.0), Bg(l.th.border), Shrink(0.0), SemHidden],
+                        [],
+                    )
+                } else {
+                    look.rule(l, lane_w)
+                },
+            )
+        }
+        list.push(mut lanes, lane_view(l, c, spec, lane, lane_w, lane_h))
+    }
+    ui_core.vnode.col(
+        [W(w), Gap(20.0)],
+        [
+            ui_core.vnode.col(
+                [W(w), Gap(6.0)],
+                [
+                    look.words(l, "Challenge \(spec.number)", 14.0, l.mute),
+                    look.heading(look.strong(l, clone(spec.title), 32.0), 1),
+                    ui_core.vnode.box_v(
+                        [MaxW(look.lesser(w, 680.0))],
+                        [look.words(l, clone(spec.task), 17.0, l.th.text_muted)],
+                    ),
+                ],
+            ),
+            ui_core.vnode.row([W(w), Gap(10.0), Wrap], take deeds),
+            ui_core.vnode.box_v(
+                [W(w), MinH(26.0)],
+                [
+                    ui_core.vnode.text_keyed(
+                        ui_core.vnode.key_str("told"),
+                        take told,
+                        [
+                            FontSize(16.0),
+                            LineHeight(24.0),
+                            FontId(l.th.font_ui),
+                            TextColor(l.th.text),
+                            MaxW(w),
+                        ],
+                    ),
+                ],
+            ),
+            playback(l, c, w),
+            look.rule(l, w),
+            if beside {
+                ui_core.vnode.row([Gap(32.0), W(w)], take lanes)
+            } else {
+                ui_core.vnode.col([Gap(28.0), W(w)], take lanes)
+            },
+        ],
+    )
+}

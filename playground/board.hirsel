@@ -247,7 +247,8 @@ pub fn send(mut lab: Lab, node: u64) {
     act(mut lab, None, Ask(1, node, "{\"type\":\"broadcast\",\"message\":\(value)}"))
 }
 
-/// Moves to the next instant at which either cluster does something.
+/// Moves to the next instant at which either cluster does something. Stays
+/// where it is when nothing more is going to happen.
 pub fn step(mut lab: Lab) {
     let mut at = END_MS
     for i in 0 .. list.len(lab.lanes) {
@@ -258,7 +259,9 @@ pub fn step(mut lab: Lab) {
     if lab.done < list.len(lab.acts) {
         at = order.min(at, lab.acts[lab.done].at_ms)
     }
-    advance(mut lab, at)
+    if at < END_MS {
+        advance(mut lab, at)
+    }
 }
 
 /// The message between nodes that arrives next.

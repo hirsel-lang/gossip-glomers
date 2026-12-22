@@ -1,0 +1,342 @@
+// The page's colours, type and small parts, after the design language of hirsel.ai.
+
+type Color = ui_core.geom.Color
+
+pub type Look {
+    th: ui_widgets.theme.Theme,
+    bold: u32,
+    dark: bool,
+    /// Quieter than running text, for labels.
+    mute: Color,
+    /// Messages on their way.
+    sky: Color,
+    /// Lines between nodes.
+    thread: Color
+}
+
+fn hex(c: u32) -> Color noalloc {
+    ui_core.geom.hex(c)
+}
+
+fn pick(dark: bool, light: u32, night: u32) -> Color noalloc {
+    hex(
+        if dark {
+            night
+        } else {
+            light
+        },
+    )
+}
+
+pub fn look(dark: bool, text: u32, bold: u32, mono: u32) -> Look noalloc {
+    let mut th = if dark {
+        ui_widgets.theme.theme_dark()
+    } else {
+        ui_widgets.theme.theme_light()
+    }
+    th.bg = pick(dark, 0xF8F6EF, 0x14211E)
+    th.surface = th.bg
+    th.surface_alt = pick(dark, 0xEFEFE6, 0x1E302B)
+    th.surface_raised = pick(dark, 0xE9EBE3, 0x203530)
+    th.surface_lifted = pick(dark, 0xFFFEF9, 0x304B44)
+    th.border = pick(dark, 0xC5CAC1, 0x3A5049)
+    th.border_focus = pick(dark, 0x184D40, 0xA9D8C6)
+    th.text = pick(dark, 0x192522, 0xF3F1E7)
+    th.text_muted = pick(dark, 0x43514A, 0xDCE1D8)
+    th.text_inverse = th.bg
+    th.accent = pick(dark, 0x184D40, 0xA9D8C6)
+    th.accent_hover = pick(dark, 0x304B44, 0xC3E6D8)
+    th.on_accent = pick(dark, 0xF8F6EF, 0x14211E)
+    th.on_danger = th.on_accent
+    th.hover = th.surface_raised
+    th.pressed = th.surface_alt
+    th.success = pick(dark, 0x236242, 0xA0D9AE)
+    th.danger = pick(dark, 0xAB3321, 0xFF9E86)
+    th.radius_sm = 2.0
+    th.radius_md = 3.0
+    th.radius_lg = 3.0
+    th.font_ui = text
+    th.font_mono = mono
+    Look(
+        th,
+        bold,
+        dark,
+        mute: pick(dark, 0x536059, 0xAFBEB5),
+        sky: pick(dark, 0x3E6074, 0x9CC3DA),
+        thread: pick(dark, 0xAEB6AC, 0x4A625A),
+    )
+}
+
+pub fn real(n: u64) -> f32 noalloc {
+    float.from_int(n)
+}
+
+pub fn lesser(a: f32, b: f32) -> f32 noalloc {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn greater(a: f32, b: f32) -> f32 noalloc {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+pub fn words(l: Look, take s: String, size: f32, color: Color) -> msg.El {
+    ui_core.vnode.text_v(
+        take s,
+        [FontSize(size), LineHeight(size * 1.45), TextColor(color), FontId(l.th.font_ui)],
+    )
+}
+
+pub fn strong(l: Look, take s: String, size: f32) -> msg.El {
+    ui_core.vnode.text_v(
+        take s,
+        [FontSize(size), LineHeight(size * 1.25), TextColor(l.th.text), FontId(l.bold)],
+    )
+}
+
+pub fn mono(l: Look, take s: String, size: f32, color: Color) -> msg.El {
+    ui_core.vnode.text_v(
+        take s,
+        [FontSize(size), TextColor(color), FontId(l.th.font_mono), NoWrap, Ellipsis],
+    )
+}
+
+pub fn heading(take el: msg.El, level: u32) -> msg.El {
+    ui_core.vnode.box_v([SemRole(RoleHeading), SemLevel(level)], [el])
+}
+
+pub fn rule(l: Look, width: f32) -> msg.El {
+    ui_core.vnode.box_v([W(width), H(1.0), Bg(l.th.border), Shrink(0.0), SemHidden], [])
+}
+
+/// A button. The page has one `main` action at a time, filled with pine.
+pub fn control(l: Look, name: String, m: msg.Msg, main: bool, height: f32) -> msg.El {
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(name),
+        string.from(name),
+        [
+            FontSize(14.0),
+            FontId(
+                if main {
+                    l.bold
+                } else {
+                    l.th.font_ui
+                },
+            ),
+            TextColor(
+                if main {
+                    l.th.on_accent
+                } else {
+                    l.th.text
+                },
+            ),
+            Bg(
+                if main {
+                    l.th.accent
+                } else {
+                    l.th.bg
+                },
+            ),
+            Border(
+                width: 1.0,
+                color: if main {
+                    l.th.accent
+                } else {
+                    l.th.border
+                },
+            ),
+            Radius(l.th.radius_sm),
+            H(height),
+            PadXY(x: 14.0, y: 0.0),
+            Row,
+            AlignItems(AlignCenter),
+            JustifyContent(JustifyCenter),
+            Shrink(0.0),
+            NoWrap,
+            Cursor(CursorPointer),
+        ],
+        [
+            Bg(
+                if main {
+                    l.th.accent_hover
+                } else {
+                    l.th.hover
+                },
+            ),
+            Border(
+                width: 1.0,
+                color: if main {
+                    l.th.accent_hover
+                } else {
+                    l.th.accent
+                },
+            ),
+        ],
+        m,
+    )
+}
+
+pub fn at(key: u64, x: f32, y: f32, take child: msg.El) -> msg.El {
+    ui_core.vnode.overlay(
+        key,
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, x, y),
+        [],
+        take child,
+    )
+}
+
+/// Like `at`, with the child's centre at the point.
+pub fn around(key: u64, x: f32, y: f32, w: f32, h: f32, take child: msg.El) -> msg.El {
+    at(
+        key,
+        x - w / 2.0,
+        y - h / 2.0,
+        ui_core.vnode.box_v(
+            [
+                W(w),
+                H(h),
+                Row,
+                AlignItems(AlignCenter),
+                JustifyContent(JustifyCenter),
+                NoPointerSelf,
+            ],
+            [child],
+        ),
+    )
+}
+
+pub fn line(key: u64, from: (f32, f32), to: (f32, f32), width: f32, color: Color) -> msg.El {
+    let ((ax, ay), (bx, by)) = (from, to)
+    let (x0, y0, x1, y1) = if ax <= bx {
+        (ax, ay, bx, by)
+    } else {
+        (bx, by, ax, ay)
+    }
+    let top = lesser(y0, y1)
+    if x1 - x0 < 1.0 {
+        return at(
+            key,
+            x0 - width / 2.0,
+            top,
+            ui_core.vnode.box_v(
+                [W(width), H(greater(y0, y1) - top), Bg(color), NoPointer, SemHidden],
+                [],
+            ),
+        )
+    }
+    at(
+        key,
+        x0,
+        top,
+        ui_core.vnode.box_v(
+            [
+                W(x1 - x0),
+                H(greater(greater(y0, y1) - top, 1.0)),
+                Stroke(y0: y0 - top, y1: y1 - top, width, color),
+                NoPointer,
+                SemHidden,
+            ],
+            [],
+        ),
+    )
+}
+
+pub fn along(from: (f32, f32), to: (f32, f32), part: f32) -> (f32, f32) noalloc {
+    let ((ax, ay), (bx, by)) = (from, to)
+    (ax + (bx - ax) * part, ay + (by - ay) * part)
+}
+
+/// A line between nodes. A cut one stops short of the middle from both ends.
+pub fn link(l: Look, key: u64, from: (f32, f32), to: (f32, f32), severed: bool) -> List[msg.El] {
+    if !severed {
+        return [line(key, from, to, 1.5, l.thread)]
+    }
+    [
+        line(key, from, along(from, to, 0.4), 1.5, l.thread),
+        line(ui_core.vnode.key_indexed("other end", key), along(from, to, 0.6), to, 1.5, l.thread),
+    ]
+}
+
+/// The mark where a message was lost.
+pub fn cross(l: Look, key: u64, x: f32, y: f32) -> msg.El {
+    let r: f32 = 5.0
+    at(
+        key,
+        x - r,
+        y - r,
+        ui_core.vnode.box_v(
+            [W(2.0 * r), H(2.0 * r), NoPointer, SemHidden],
+            [
+                line(1, (0.0, 0.0), (2.0 * r, 2.0 * r), 2.5, l.th.danger),
+                line(2, (0.0, 2.0 * r), (2.0 * r, 0.0), 2.5, l.th.danger),
+            ],
+        ),
+    )
+}
+
+// Cosine of `k` twenty-fourths of a turn.
+fn cosine(k: u64) -> f32 noalloc {
+    let q = k % 24
+    let half = if q > 12 {
+        24 - q
+    } else {
+        q
+    }
+    let near = if half > 6 {
+        12 - half
+    } else {
+        half
+    }
+    let c: f32 = match near {
+        0 => 1.0,
+        1 => 0.9659258,
+        2 => 0.8660254,
+        3 => 0.7071068,
+        4 => 0.5,
+        5 => 0.2588190,
+        _ => 0.0,
+    }
+    if half > 6 {
+        -c
+    } else {
+        c
+    }
+}
+
+/// Where one of 25 nodes sits in a square of side 1: in a grid, or on a ring around `n0`.
+pub fn place(hub: bool, node: u64) -> (f32, f32) noalloc {
+    if !hub {
+        (0.1 + 0.2 * real(node % 5), 0.1 + 0.2 * real(node / 5))
+    } else if node == 0 {
+        (0.5, 0.5)
+    } else {
+        (0.5 + 0.44 * cosine(node + 17), 0.5 + 0.44 * cosine(node + 11))
+    }
+}
+
+/// Part of a slider's rail, `wide` long from its start.
+pub fn rail(name: String, wide: f32, color: Color) -> msg.El {
+    at(
+        ui_core.vnode.key_str(name),
+        0.0,
+        21.0,
+        ui_core.vnode.box_v([W(wide), H(2.0), Bg(color), NoPointer], []),
+    )
+}
+
+/// A slider's handle at `x`.
+pub fn knob(l: Look, x: f32) -> msg.El {
+    at(
+        ui_core.vnode.key_str("knob"),
+        x - 7.0,
+        15.0,
+        ui_core.vnode.box_v([W(14.0), H(14.0), Radius(7.0), Bg(l.th.accent), NoPointer], []),
+    )
+}

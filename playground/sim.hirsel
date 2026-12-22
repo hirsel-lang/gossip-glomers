@@ -1,0 +1,607 @@
+// The simulator: two clusters of 25 nodes that run in the page on simulated
+// time, so that any moment can be played again.
+
+pub type Lab {
+    board: board.Lab,
+    playing: bool,
+    /// Simulated time passes at one part in `slow` of wall time.
+    slow: u64,
+    /// Wall time not yet turned into simulated time, in milliseconds.
+    owing: f64,
+    picked: Option[(u64, u64)]
+}
+
+pub const SCRUB: String = "scrub"
+
+fn begin(seed: u64) -> board.Lab {
+    let mut lab = board.new(seed)
+    board.send(mut lab, 12)
+    lab
+}
+
+pub fn new() -> Lab {
+    Lab(board: begin(1), playing: true, slow: 4, owing: 0.0, picked: None)
+}
+
+/// The message a lane's Drop and Delay buttons act on.
+fn target(app: Lab, lane: u64) -> Option[u64] {
+    if let Some((l, id)) = app.picked {
+        if l == lane
+            && map.contains(maelstrom_sim.cluster.flight(app.board.lanes[lane].cluster), id) {
+            return Some(id)
+        }
+    }
+    board.soonest(app.board.lanes[lane])
+}
+
+fn sides(isolate: bool) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for i in 0 .. board.NODES {
+        list.push(
+            mut out,
+            if isolate {
+                i == 0
+            } else {
+                i % board.SIDE < 2
+            },
+        )
+    }
+    out
+}
+
+pub fn handle(mut app: Lab, m: msg.Msg) {
+    match m {
+        Send(node) => board.send(mut app.board, int.widen(node)),
+        Pick(lane, id) => {
+            app.picked = Some((int.widen(lane), int.widen(id)))
+            app.playing = false
+        },
+        DropIt(lane) => {
+            let l: u64 = int.widen(lane)
+            if let Some(id) = target(app, l) {
+                board.act(mut app.board, Some(l), Drop(id))
+            }
+        },
+        DelayIt(lane) => {
+            let l: u64 = int.widen(lane)
+            if let Some(id) = target(app, l) {
+                board.act(mut app.board, Some(l), Delay(id, 1000))
+            }
+        },
+        Play => {
+            if app.board.now_ms >= board.END_MS {
+                board.rewind(mut app.board, 0)
+            }
+            app.playing = !app.playing
+        },
+        StepOn => {
+            app.playing = false
+            board.step(mut app.board)
+        },
+        StepBack => {
+            app.playing = false
+            let to = int.saturating_sub(app.board.now_ms, 50)
+            board.seek(mut app.board, to)
+        },
+        Slower => {
+            app.slow = match app.slow {
+                1 => 4,
+                4 => 20,
+                _ => 1,
+            }
+        },
+        Split => board.act(mut app.board, None, Cut(sides(false))),
+        Isolate => board.act(mut app.board, None, Cut(sides(true))),
+        Heal => board.act(mut app.board, None, Heal),
+        Again => {
+            board.rewind(mut app.board, 0)
+            app.playing = true
+        },
+        Reseed => {
+            app.board = begin(app.board.seed + 1)
+            app.picked = None
+            app.playing = true
+        },
+        _ => (),
+    }
+}
+
+/// Lets `passed` milliseconds of the page's time go by.
+pub fn advance(mut app: Lab, passed: f64) -> bool {
+    if !app.playing {
+        return false
+    }
+    let slow: f64 = float.from_int(app.slow)
+    app.owing += passed / slow
+    let whole: Result[u64, FloatError] = float.to_int(float.floor(app.owing))
+    let ms = result.unwrap_or(whole, 0)
+    if ms > 0 {
+        let gone: f64 = float.from_int(ms)
+        app.owing -= gone
+        let to = app.board.now_ms + ms
+        board.advance(mut app.board, to)
+    }
+    if app.board.now_ms >= board.END_MS {
+        app.playing = false
+    }
+    ms > 0
+}
+
+/// Goes to the moment at `part` of the slider.
+pub fn seek(mut app: Lab, part: f32) {
+    let at: Result[u64, FloatError] = float.to_int(float.round(part * look.real(board.END_MS)))
+    app.playing = false
+    board.seek(mut app.board, result.unwrap_or(at, 0))
+}
+
+/// `ms` as seconds with two places.
+fn seconds(ms: u64) -> String {
+    let part = ms % 1000 / 10
+    let zero = if part < 10 {
+        "0"
+    } else {
+        ""
+    }
+    "\(ms / 1000).\(zero)\(part) s"
+}
+
+fn node_view(l: look.Look, app: Lab, lane: u64, i: u64, side: f32, sent: u64) -> msg.El {
+    let one = app.board.lanes[lane]
+    let known = board.known(one, i)
+    let waiting = maelstrom_sim.cluster.outstanding(one.cluster, i)
+    let size = look.greater(side * 0.085, 26.0)
+    let (x, y) = look.place(lane == 1, i)
+    let full = known == sent && sent > 0
+    let mut kids: List[
+        msg.El,
+    ] = [
+        ui_core.vnode.text_v(
+            "\(known)",
+            [
+                FontSize(size * 0.42),
+                FontId(l.bold),
+                TextColor(
+                    if full {
+                        l.th.on_accent
+                    } else {
+                        l.th.text
+                    },
+                ),
+                NoPointer,
+            ],
+        ),
+    ]
+    if waiting > 0 {
+        list.push(
+            mut kids,
+            ui_core.vnode.overlay(
+                ui_core.vnode.key_indexed("wait\(lane)", i),
+                ui_core.vnode.spec_inline(AnchorTopRight, AnchorCenter, -2.0, 2.0),
+                [],
+                ui_core.vnode.box_v(
+                    [Bg(l.sky), Radius(7.0), PadXY(x: 4.0, y: 1.0), NoPointer],
+                    [look.words(l, "\(waiting)", 10.0, l.th.on_accent)],
+                ),
+            ),
+        )
+    }
+    look.around(
+        ui_core.vnode.key_indexed("spot\(lane)", i),
+        x * side,
+        y * side,
+        size,
+        size,
+        ui_core.vnode.named(
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("node\(lane)", i),
+                [
+                    W(size),
+                    H(size),
+                    Radius(size / 2.0),
+                    Bg(
+                        if full {
+                            l.th.accent
+                        } else if known > 0 {
+                            l.th.surface_raised
+                        } else {
+                            l.th.surface_lifted
+                        },
+                    ),
+                    Border(
+                        width: 1.5,
+                        color: if known > 0 {
+                            l.th.accent
+                        } else {
+                            l.thread
+                        },
+                    ),
+                    Row,
+                    AlignItems(AlignCenter),
+                    JustifyContent(JustifyCenter),
+                    HitSlop(x: 6.0, y: 6.0),
+                    Cursor(CursorPointer),
+                ],
+                [Border(width: 2.5, color: l.th.accent)],
+                Send(int.truncate(i)),
+                take kids,
+            ), "Send a value to n\(i), which knows \(known) of \(sent) and waits for \(waiting) replies",
+        ),
+    )
+}
+
+fn packet_view(
+    l: look.Look,
+    app: Lab,
+    lane: u64,
+    id: u64,
+    p: maelstrom_sim.cluster.Packet,
+    side: f32,
+) -> msg.El {
+    let span = look.real(order.max(p.due_ms - p.sent_ms, 1))
+    let done = look.lesser(look.real(app.board.now_ms - p.sent_ms) / span, 1.0)
+    let (
+        x,
+        y,
+    ) = look.along(
+        look.place(lane == 1, board.index(p.from)),
+        look.place(lane == 1, board.index(p.to)),
+        done,
+    )
+    let reply = string.contains(p.line, "gossip_ok")
+    let size: f32 = if reply {
+        6.0
+    } else {
+        10.0
+    }
+    let chosen = app.picked == Some((lane, id))
+    look.at(
+        ui_core.vnode.key_indexed("packet\(lane)", id),
+        x * side - size / 2.0,
+        y * side - size / 2.0,
+        ui_core.vnode.named(
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("pick\(lane)", id),
+                [
+                    W(size),
+                    H(size),
+                    Radius(size / 2.0),
+                    Bg(
+                        if reply {
+                            l.mute
+                        } else {
+                            l.sky
+                        },
+                    ),
+                    Border(
+                        width: if chosen {
+                            3.0
+                        } else {
+                            0.0
+                        },
+                        color: l.th.danger,
+                    ),
+                    HitSlop(x: 6.0, y: 6.0),
+                    NoTabStop,
+                    Cursor(CursorPointer),
+                ],
+                [],
+                Pick(int.truncate(lane), int.truncate(id)),
+                [],
+            ), "Message \(id) from \(p.from) to \(p.to)",
+        ),
+    )
+}
+
+fn picture(l: look.Look, app: Lab, lane: u64, side: f32) -> msg.El {
+    let one = app.board.lanes[lane]
+    let sent = board.sent(app.board)
+    let cut = maelstrom_sim.cluster.cut(one.cluster)
+    let mut kids: List[msg.El] = list.new()
+    for i in 0 .. board.NODES {
+        let (ax, ay) = look.place(lane == 1, i)
+        for near in maelstrom_sim.cluster.state(one.cluster, i).neighbours {
+            let j = board.index(near.id)
+            if i < j {
+                let severed = match cut {
+                    Some(s) => s[i] != s[j],
+                    None => false,
+                }
+                let (bx, by) = look.place(lane == 1, j)
+                let key = ui_core.vnode.key_indexed("edge\(lane)", i * board.NODES + j)
+                for take part in look.link(
+                    l,
+                    key,
+                    (ax * side, ay * side),
+                    (bx * side, by * side),
+                    severed,
+                ) {
+                    list.push(mut kids, take part)
+                }
+            }
+        }
+    }
+    for i in 0 .. board.NODES {
+        list.push(mut kids, node_view(l, app, lane, i, side, sent))
+    }
+    for (id, p) in maelstrom_sim.cluster.flight(one.cluster) {
+        if string.starts_with(p.from, "n") && string.starts_with(p.to, "n") {
+            list.push(mut kids, packet_view(l, app, lane, id, p, side))
+        }
+    }
+    ui_core.vnode.box_v([W(side), H(side), Shrink(0.0)], take kids)
+}
+
+/// The kind of message a line carries, such as `gossip`.
+fn kind_of(line: String) -> String {
+    let mut kind = "a message"
+    region r {
+        if let Ok(doc) = std.json.parse(r, line) {
+            if let Some(body) = std.json.field(doc, "body") {
+                if let Ok(text) = std.json.text_field(body, "type") {
+                    kind = string.from(text)
+                }
+            }
+        }
+    }
+    kind
+}
+
+fn told(what: maelstrom_sim.cluster.Happening) -> Option[String] {
+    match what {
+        Sent(id, from, to, line) => {
+            if string.starts_with(from, "c") {
+                Some("\(to) hears \(kind_of(line)) from a client")
+            } else if string.starts_with(to, "n") {
+                Some("\(from) sends \(kind_of(line)) to \(to), message \(id)")
+            } else {
+                None
+            }
+        },
+        Lost(id, Partitioned) => Some("message \(id) is lost at the cut"),
+        Lost(id, Dropped) => Some("message \(id) is dropped by hand"),
+        Lost(id, Unlucky) => Some("message \(id) is lost"),
+        Divided(_) => Some("the network is cut"),
+        Healed => Some("the network heals"),
+        _ => None,
+    }
+}
+
+fn recent(l: look.Look, app: Lab, lane: u64, many: u64, w: f32) -> msg.El {
+    let history = maelstrom_sim.cluster.history(app.board.lanes[lane].cluster)
+    let mut kids: List[msg.El] = list.new()
+    let mut i = list.len(history)
+    while i > 0 && list.len(kids) < many {
+        i -= 1
+        if let Some(take line) = told(history[i].what) {
+            list.push(mut kids, look.mono(l, "\(history[i].at_ms) ms  \(line)", 12.0, l.mute))
+        }
+    }
+    ui_core.vnode.col([W(w), Gap(3.0), H(19.0 * look.real(many)), Clip], take kids)
+}
+
+fn tagged(l: look.Look, name: String, take s: String, size: f32) -> msg.El {
+    ui_core.vnode.text_keyed(
+        ui_core.vnode.key_str(name),
+        take s,
+        [FontSize(size), TextColor(l.th.text), FontId(l.bold)],
+    )
+}
+
+fn figure(l: look.Look, name: String, take value: String, label: String) -> msg.El {
+    ui_core.vnode.col(
+        [Gap(1.0), MinW(84.0)],
+        [tagged(l, name, take value, 17.0), look.words(l, string.from(label), 13.0, l.mute)],
+    )
+}
+
+fn lane_view(l: look.Look, app: Lab, lane: u64, w: f32, side: f32) -> msg.El {
+    let one = app.board.lanes[lane]
+    let sent = board.sent(app.board)
+    let total = maelstrom_sim.cluster.server_messages(one.cluster)
+    let tenths = if sent == 0 {
+        0
+    } else {
+        total * 10 / sent
+    }
+    let arrived = match one.took_ms {
+        Some(ms) => "\(ms) ms",
+        None => "not yet",
+    }
+    let (title, how) = if lane == 0 {
+        ("Grid", "Each node tells its grid neighbours at once and repeats until they confirm.")
+    } else {
+        ("Hub and batches", "Nodes save up values and pass them through n0, which tells everyone.")
+    }
+    let key: u32 = int.truncate(lane)
+    ui_core.vnode.col(
+        [W(w), Gap(14.0), Shrink(0.0)],
+        [
+            ui_core.vnode.col(
+                [Gap(4.0), MinH(66.0)],
+                [
+                    look.heading(tagged(l, "title\(lane)", string.from(title), 19.0), 2),
+                    ui_core.vnode.box_v(
+                        [W(w)],
+                        [look.words(l, string.from(how), 14.0, l.th.text_muted)],
+                    ),
+                ],
+            ),
+            picture(l, app, lane, side),
+            ui_core.vnode.row(
+                [W(w), Gap(12.0), Wrap],
+                [
+                    figure(
+                        l, "reached\(lane)", "\(board.reached(one, sent)) of \(board.NODES)",
+                        "know everything",
+                    ),
+                    figure(l, "took\(lane)", take arrived, "to reach all"),
+                    figure(l, "total\(lane)", "\(total)", "messages"),
+                    figure(l, "each\(lane)", "\(tenths / 10).\(tenths % 10)", "per value"),
+                    figure(l, "retries\(lane)", "\(board.retries(one))", "repeats"),
+                ],
+            ),
+            ui_core.vnode.row(
+                [Gap(8.0), Wrap],
+                [
+                    ui_core.vnode.named(
+                        look.control(
+                            l,
+                            "Drop message",
+                            DropIt(key),
+                            false,
+                            40.0,
+                        ), "Drop a message on the \(title) side",
+                    ),
+                    ui_core.vnode.named(
+                        look.control(
+                            l,
+                            "Delay it 1 s",
+                            DelayIt(key),
+                            false,
+                            40.0,
+                        ), "Delay a message on the \(title) side by a second",
+                    ),
+                ],
+            ),
+            look.rule(l, w),
+            recent(l, app, lane, 5, w),
+        ],
+    )
+}
+
+fn scrubber(l: look.Look, app: Lab, width: f32) -> msg.El {
+    let end = look.real(board.END_MS)
+    let here = width * look.real(app.board.now_ms) / end
+    let mut kids: List[
+        msg.El,
+    ] = [look.rail("rail", width, l.th.border), look.rail("gone", here, l.th.accent)]
+    for i in 0 .. list.len(app.board.acts) {
+        let a = app.board.acts[i]
+        let color = match a.what {
+            Ask(_, _, _) => l.sky,
+            Heal => l.th.success,
+            _ => l.th.danger,
+        }
+        list.push(
+            mut kids,
+            look.at(
+                ui_core.vnode.key_indexed("act", i),
+                width * look.real(a.at_ms) / end - 1.0,
+                16.0,
+                ui_core.vnode.box_v([W(2.0), H(12.0), Bg(color), NoPointer], []),
+            ),
+        )
+    }
+    list.push(mut kids, look.knob(l, here))
+    ui_core.vnode.described(
+        ui_core.vnode.keyed_box(
+            ui_core.vnode.key_str(SCRUB),
+            [
+                W(width),
+                H(44.0),
+                Draggable,
+                Cursor(CursorGrab),
+                SemRole(RoleSlider),
+                SemRange(now: look.real(app.board.now_ms), min: 0.0, max: end),
+            ],
+            take kids,
+        ),
+        "Simulated time",
+        seconds(app.board.now_ms),
+    )
+}
+
+pub fn draw(l: look.Look, app: Lab, w: f32) -> msg.El {
+    let beside = w >= 760.0
+    let lane_w = if beside {
+        (w - 65.0) / 2.0
+    } else {
+        w
+    }
+    let side = look.lesser(lane_w, 440.0)
+    let cut = option.is_some(maelstrom_sim.cluster.cut(app.board.lanes[0].cluster))
+    let rate = match app.slow {
+        1 => "Full speed",
+        4 => "Quarter speed",
+        _ => "1/20 speed",
+    }
+    let between: msg.El = if beside {
+        ui_core.vnode.box_v([W(1.0), H(side + 420.0), Bg(l.th.border), Shrink(0.0), SemHidden], [])
+    } else {
+        look.rule(l, w)
+    }
+    let boards: List[
+        msg.El,
+    ] = [lane_view(l, app, 0, lane_w, side), take between, lane_view(l, app, 1, lane_w, side)]
+    let mut buttons: List[msg.El] = [
+        look.control(
+            l,
+            if app.playing {
+                "Pause"
+            } else {
+                "Play"
+            },
+            Play,
+            true,
+            44.0,
+        ),
+    ]
+    let rest: List[
+        (String, msg.Msg),
+    ] = [
+        ("Back 50 ms", StepBack),
+        ("Next event", StepOn),
+        (rate, Slower),
+        ("Cut 10 from 15", Split),
+        ("Cut off n0", Isolate),
+        ("Heal", Heal),
+        ("Replay", Again),
+        ("New seed", Reseed),
+    ]
+    for (name, m) in rest {
+        list.push(mut buttons, look.control(l, name, m, cut && name == "Heal", 44.0))
+    }
+    ui_core.vnode.col(
+        [W(w), Gap(20.0)],
+        [
+            ui_core.vnode.col(
+                [W(w), Gap(6.0)],
+                [
+                    look.words(l, "Not real nodes", 14.0, l.mute),
+                    look.heading(look.strong(l, "Simulator", 32.0), 1),
+                    ui_core.vnode.box_v(
+                        [MaxW(look.lesser(w, 680.0))],
+                        [
+                            look.words(
+                                l,
+                                "The same node logic on simulated time, inside this page. Here you can go back and change what happened. Click a node to send both sides the next value.",
+                                17.0,
+                                l.th.text_muted,
+                            ),
+                        ],
+                    ),
+                ],
+            ),
+            ui_core.vnode.row([W(w), Gap(10.0), Wrap], take buttons),
+            ui_core.vnode.col(
+                [W(w)],
+                [
+                    ui_core.vnode.row(
+                        [Gap(12.0), AlignItems(AlignCenter)],
+                        [
+                            tagged(l, "clock", seconds(app.board.now_ms), 17.0),
+                            look.words(l, "simulated, seed \(app.board.seed)", 14.0, l.mute),
+                        ],
+                    ),
+                    scrubber(l, app, w),
+                ],
+            ),
+            look.rule(l, w),
+            if beside {
+                ui_core.vnode.row([Gap(32.0), W(w)], take boards)
+            } else {
+                ui_core.vnode.col([Gap(28.0), W(w)], take boards)
+            },
+        ],
+    )
+}

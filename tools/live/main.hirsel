@@ -1,0 +1,382 @@
+// The playground's server. It runs the nodes a viewer looks at as processes on
+// this machine, carries messages between them, and streams what happens to
+// every browser that watches. Viewers of a challenge share its nodes.
+
+const PORT: u16 = 8790
+
+/// How long a challenge's nodes go on without a viewer.
+const IDLE_MS: u64 = 10000
+
+const LANES_BYTES: u64 = 268435456
+
+type Viewer: send {
+    id: u64,
+    to: Sender[session.Notice],
+    watching: Option[live.catalogue.Which]
+}
+
+type Live {
+    which: live.catalogue.Which,
+    run: runner.Run,
+    seen_ms: u64
+}
+
+type HubJob: send {
+    inbox: Receiver[session.ToHub],
+    /// For the tasks that read the nodes.
+    own: Sender[session.ToHub],
+    cli: Exec,
+    clock: Clock,
+    tasks: Tasks
+}
+
+type CheckJob: send {
+    cli: Exec,
+    clock: Clock,
+    tasks: Tasks,
+    out: Stdout
+}
+
+fn since_ms(c: Clock, start_ns: u64) -> u64 noalloc {
+    (host.mono_ns(c) - start_ns) / 1000000
+}
+
+fn news(n: live.scene.News) -> Bytes {
+    let mut out: Bytes = list.new()
+    let _ = std.codec.encode(std.codec.of(), mut out, n)
+    out
+}
+
+fn push(v: Viewer, take data: Bytes) -> bool {
+    match channel.try_send(v.to, Push(take data)) {
+        Ok(()) => true,
+        Error(_) => false,
+    }
+}
+
+fn find(lives: List[Live], which: live.catalogue.Which) -> Option[u64] noalloc {
+    for i in 0 .. list.len(lives) {
+        if lives[i].which == which {
+            return Some(i)
+        }
+    }
+    None
+}
+
+fn wrap(take n: runner.Notice) -> session.ToHub {
+    Node(take n)
+}
+
+fn hub(take job: HubJob) waits {
+    let HubJob(inbox: take inbox, own: take own, cli, clock: c, tasks) = take job
+    let start_ns = host.mono_ns(c)
+    let mut viewers: List[Viewer] = list.new()
+    let mut lives: List[Live] = list.new()
+    let mut runs = 0u64
+    loop {
+        let mut wake = since_ms(c, start_ns) + 1000
+        for l in lives {
+            wake = order.min(wake, cluster.next_ms(l.run.cluster))
+        }
+        let mut waiting = channel.receive_until(inbox, At(c, start_ns + wake * 1000000))
+        let mut taken = 0u64
+        loop {
+            let now = since_ms(c, start_ns)
+            match take waiting {
+                Ok(Node(take n)) => for i in 0 .. list.len(lives) {
+                    runner.notice(mut lives[i].run, now, n)
+                },
+                Ok(
+                    Join(id, to: take to),
+                ) => list.push(mut viewers, Viewer(id, to: take to, watching: None)),
+                Ok(Leave(id)) => {
+                    let all = replace(mut viewers, list.new())
+                    for take v in take all {
+                        if v.id != id {
+                            list.push(mut viewers, take v)
+                        }
+                    }
+                },
+                Ok(From(id, data: take data)) => {
+                    let ask: Result[
+                        live.scene.Ask,
+                        std.codec.DecodeError,
+                    ] = std.codec.decode(std.codec.of(), data)
+                    for i in 0 .. list.len(viewers) {
+                        if viewers[i].id != id {
+                            continue
+                        }
+                        match ask {
+                            Ok(Watch(which)) => {
+                                if option.is_none(find(lives, which)) {
+                                    list.push(
+                                        mut lives,
+                                        Live(
+                                            which,
+                                            run: runner.new(which, host.mono_ns(c), now),
+                                            seen_ms: now,
+                                        ),
+                                    )
+                                }
+                                let at = option.unwrap(find(lives, which))
+                                viewers[i].watching = Some(which)
+                                let hello = news(Welcome(
+                                    now_ms: now,
+                                    scene: clone(lives[at].run.scene),
+                                ))
+                                let _ = push(viewers[i], take hello)
+                            },
+                            Ok(Do(deed)) => {
+                                if let Some(which) = viewers[i].watching {
+                                    if let Some(at) = find(lives, which) {
+                                        cluster.ask(mut lives[at].run.cluster, now, deed)
+                                    }
+                                }
+                            },
+                            Error(_) => (),
+                        }
+                    }
+                },
+                Error(Empty) => break,
+                Error(Closed) => return,
+            }
+            taken += 1
+            if taken == 256 {
+                break
+            }
+            waiting = channel.try_receive(inbox)
+        }
+
+        let now = since_ms(c, start_ns)
+        for i in 0 .. list.len(lives) {
+            let events = runner.advance(mut lives[i].run, cli, tasks, c, now, mut runs, own, wrap)
+            let which = lives[i].which
+            let told = !list.is_empty(events)
+            let data = if told {
+                news(Batch(now_ms: now, events: take events))
+            } else {
+                list.new()
+            }
+            let all = replace(mut viewers, list.new())
+            for take v in take all {
+                if v.watching == Some(which) {
+                    lives[i].seen_ms = now
+                    if told && !push(v, clone(data)) {
+                        // Too far behind to catch up. The browser connects again.
+                        let _ = channel.try_send(v.to, Kick)
+                        continue
+                    }
+                }
+                list.push(mut viewers, take v)
+            }
+        }
+        let all = replace(mut lives, list.new())
+        for take l in take all {
+            if now > l.seen_ms + IDLE_MS {
+                let Live(which: _, run: take run, seen_ms: _) = take l
+                runner.stop_all(take run)
+            } else {
+                list.push(mut lives, take l)
+            }
+        }
+    }
+}
+
+fn origins(port: u16, more: List[String]) -> Option[std.http_origin.OriginPolicy] {
+    let mut allowed: List[String] = ["http://127.0.0.1:\(port)", "http://localhost:\(port)"]
+    for o in more {
+        list.push(mut allowed, clone(o))
+    }
+    result.ok(std.http_origin.origin_policy(take allowed, false))
+}
+
+fn serve(
+    take listener: Listener,
+    config: std.wsock.Config,
+    root: Dir,
+    cli: Exec,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+) waits {
+    let Ok(take pool) = std.wsock.pending(config) else {
+        return
+    }
+    let (to_hub, inbox): (Sender[session.ToHub], Receiver[session.ToHub]) = channel.new(4096)
+    let job = HubJob(inbox: take inbox, own: channel.sender(to_hub), cli, clock: c, tasks)
+    let mut running = task.spawn(tasks, bytes LANES_BYTES, take job, hub)
+    let mut accepting = take listener
+    let mut sessions: List[Task[()]] = list.new()
+    let mut id = 0u64
+    loop {
+        match task.try_join(take running) {
+            Ok(Error(Failed(causes))) => {
+                let _ = stdout.write(out, "the nodes stopped: \(std.task.causes_text(causes))\n")
+                return
+            },
+            Ok(_) => return,
+            Error(take still) => {
+                running = take still
+            },
+        }
+        let accepted = host.accept(mut accepting, At(c, host.mono_ns(c) + 250000000))
+        let all = replace(mut sessions, list.new())
+        for take s in take all {
+            if let Error(take still) = task.try_join(take s) {
+                list.push(mut sessions, take still)
+            }
+        }
+        let (socket, peer) = match take accepted {
+            Ok(take pair) => take pair,
+            Error(TimedOut) => continue,
+            Error(_) => break,
+        }
+        let slot = match std.wsock.acquire(pool) {
+            Ok(Some(take slot)) => take slot,
+            _ => {
+                let until = At(c, host.mono_ns(c) + 1000000000)
+                let _ = std.wsock.refuse_socket(take socket, 503, until)
+                continue
+            },
+        }
+        id += 1
+        let one = session.Job(
+            socket: take socket,
+            peer,
+            slot: take slot,
+            config: clone(config),
+            clock: c,
+            tasks,
+            hub: channel.sender(to_hub),
+            id,
+            root,
+        )
+        list.push(mut sessions, task.spawn(tasks, bytes 16777216, take one, session.run))
+    }
+    drop(take to_hub)
+    let _ = task.join(take running)
+}
+
+/// Runs every challenge's demonstration on the real nodes and compares the
+/// verdicts with what the page promises: where two programs stand side by
+/// side to show a failure, the first fails and the second does not. All
+/// challenges stay up until the end, in the memory the hub has for them.
+fn check(take job: CheckJob) -> bool waits {
+    let CheckJob(cli, clock: c, tasks, out) = take job
+    let start_ns = host.mono_ns(c)
+    let (to, inbox): (Sender[runner.Notice], Receiver[runner.Notice]) = channel.new(4096)
+    let mut runs = 0u64
+    let mut fine = true
+    let mut kept: List[runner.Run] = list.new()
+    for which in live.catalogue.all() {
+        let mut run = runner.new(which, host.mono_ns(c), since_ms(c, start_ns))
+        cluster.ask(mut run.cluster, since_ms(c, start_ns), Show)
+        let by = since_ms(c, start_ns) + 60000
+        loop {
+            let wake = start_ns + cluster.next_ms(run.cluster) * 1000000
+            let mut waiting = channel.receive_until(inbox, At(c, wake))
+            while let Ok(take n) = take waiting {
+                runner.notice(mut run, since_ms(c, start_ns), n)
+                waiting = channel.try_receive(inbox)
+            }
+            let now = since_ms(c, start_ns)
+            let _ = runner.advance(
+                mut run,
+                cli,
+                tasks,
+                c,
+                now,
+                mut runs,
+                to,
+                fn(take n) {
+                    take n
+                },
+            )
+            if cluster.done(run.cluster) || now > by {
+                break
+            }
+        }
+        let spec = live.catalogue.spec(which)
+        for lane in 0 .. list.len(spec.lanes) {
+            let fails = lane == 0 && spec.show == "Show the failure"
+            let (tone, text) = match cluster.verdict(run.cluster, lane) {
+                Some((tone, text)) => (tone, clone(text)),
+                None => (Waiting, "no verdict"),
+            }
+            let right = tone
+                == if fails {
+                    (Bad : live.scene.Tone)
+                } else {
+                    Good
+                }
+            fine = fine && right && cluster.done(run.cluster)
+            let mark = if right {
+                "as promised"
+            } else {
+                "NOT AS PROMISED"
+            }
+            let _ = stdout.write(
+                out, "\(spec.title), \(spec.lanes[lane].title): \(mark). \(text)\n",
+            )
+        }
+        list.push(mut kept, take run)
+    }
+    for take run in take kept {
+        runner.stop_all(take run)
+    }
+    fine
+}
+
+pub fn main(
+    a: Args,
+    root: Dir,
+    cli: Exec,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+) -> Result[(), Exit] waits {
+    if args.get(a, 0) == Some("check") {
+        let job = CheckJob(cli, clock: c, tasks, out)
+        return match task.join(task.spawn(tasks, bytes LANES_BYTES, take job, check)) {
+            Ok(true) => Ok(()),
+            Ok(false) | Error(Cancelled(_)) => Error(Exit(status: 1)),
+            Error(Failed(causes)) => {
+                let _ = stdout.write(out, "\(std.task.causes_text(causes))\n")
+                Error(Exit(status: 1))
+            },
+        }
+    }
+    let mut port = PORT
+    let mut more: List[String] = list.new()
+    if let Some(text) = args.get(a, 0) {
+        let parsed: Result[u16, ParseError] = int.parse(text)
+        let Ok(value) = parsed else {
+            let _ = stdout.write(out, "usage: playground_server [check | PORT [ORIGIN...]]\n")
+            return Error(Exit(status: 2))
+        }
+        port = value
+        let mut i = 1u64
+        while let Some(origin) = args.get(a, i) {
+            list.push(mut more, string.from(origin))
+            i += 1
+        }
+    }
+    for built in ["dist/sdk/index.js", "dist/assets/ui_host_web/web/host.js"] {
+        let Ok(_) = std.dir.stat(root, built) else {
+            let _ = stdout.write(out, "\(built) is missing; build the playground first\n")
+            return Error(Exit(status: 1))
+        }
+    }
+    let Some(take policy) = origins(port, more) else {
+        let _ = stdout.write(out, "an origin looks like https://example.org:8476\n")
+        return Error(Exit(status: 2))
+    }
+    let Ok((take listener, addr)) = host.listen(n, std.net.localhost(port), 64) else {
+        let _ = stdout.write(out, "port \(port) is taken\n")
+        return Error(Exit(status: 1))
+    }
+    let _ = stdout.write(out, "http://127.0.0.1:\(addr.port)/\n")
+    serve(take listener, std.wsock.defaults(take policy), root, cli, c, tasks, out)
+    Error(Exit(status: 1))
+}

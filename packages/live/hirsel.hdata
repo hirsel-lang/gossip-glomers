@@ -1,0 +1,14 @@
+pkg_v1.Package(
+    name: "local/live",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    description: Some("What the playground's server and page tell each other about running nodes."),
+    charge: ChargeV1,
+    sources: [
+        ("catalogue.hirsel", "catalogue"),
+        ("scene.hirsel", "scene"),
+        ("tape.hirsel", "tape"),
+    ],
+    dependencies: [("std", Toolchain(package: "std", major: 1, authority: []))],
+    tests: Some(Tests(sources: [], grants: [], runs: [])),
+)
