@@ -1,0 +1,64 @@
+// Prints one node's input, for profiling it away from Maelstrom.
+
+const USAGE: String = "usage: load broadcast|txn COUNT\n"
+
+const KEYS: u64 = 8
+
+fn client(id: u64, body: String) -> String {
+    "{\"src\":\"c1\",\"dest\":\"n0\",\"body\":{\"msg_id\":\(id),\(body)}}\n"
+}
+
+/// One operation in ten reads everything the node knows.
+fn broadcast(i: u64) -> String {
+    if i % 10 == 9 {
+        "\"type\":\"read\""
+    } else {
+        "\"type\":\"broadcast\",\"message\":\(i)"
+    }
+}
+
+fn txn(i: u64) -> String {
+    let key = i % KEYS
+    "\"type\":\"txn\",\"txn\":[[\"r\",\(key),null],[\"w\",\(key),\(i)],[\"w\",\((i + 1) % KEYS),\(i)]]"
+}
+
+fn shape(family: String) -> Option[fn(u64) -> String] {
+    if family == "broadcast" {
+        Some(broadcast)
+    } else if family == "txn" {
+        Some(txn)
+    } else {
+        None
+    }
+}
+
+pub fn main(a: Args, o: Stdout) -> Result[(), Exit] waits {
+    let count: Option[u64] = match args.get(a, 1) {
+        Some(text) => {
+            let parsed: Result[u64, ParseError] = int.parse(text)
+            result.ok(parsed)
+        },
+        None => None,
+    }
+    let body = match args.get(a, 0) {
+        Some(family) => shape(family),
+        None => None,
+    }
+    let (Some(body), Some(count)) = (body, count) else {
+        let _ = stdout.write(o, USAGE)
+        return Error(Exit(status: 1))
+    }
+    let mut out = std.io.out(o, 65536)
+    let mut broken = result
+        .is_err(std.io.write(
+        mut out,
+        client(0, "\"type\":\"init\",\"node_id\":\"n0\",\"node_ids\":[\"n0\"]"),
+    ))
+    for i in 1 .. count + 1 {
+        broken = broken || result.is_err(std.io.write(mut out, client(i, body(i))))
+    }
+    if broken || result.is_err(std.io.flush(mut out)) {
+        return Error(Exit(status: 1))
+    }
+    Ok(())
+}

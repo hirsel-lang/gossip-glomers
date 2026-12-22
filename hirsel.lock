@@ -96,6 +96,13 @@ pkg_v1.Lock(
             ),
             edges: ["local/checks@0", "local/glomers@0", "local/maelstrom@0", "local/maelstrom_sim@0", "std@1"],
         )),
+        ("local/load@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "tools/load",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/log_local@0", LockRow(
             kind: Member(
                 version: "0.1.0",
