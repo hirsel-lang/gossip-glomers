@@ -1,0 +1,248 @@
+/// Who a node gossips with. `Given` takes the neighbours from Maelstrom's
+/// `topology` message. `Tree(k)` orders the cluster as a tree in which each
+/// node has `k` children.
+pub type Overlay: plain + key + send = Given | Tree(u64)
+
+pub type Config: plain + key + send {
+    overlay: Overlay,
+    /// How long new values may wait to share one message. Zero sends at once.
+    batch_ms: u64,
+    /// How long to wait for an acknowledgement before sending again. `None`
+    /// sends each value once and forgets it.
+    retry_ms: Option[u64]
+}
+
+/// One send and no repair: a lost message is a lost value.
+pub const ONCE: Config = Config(overlay: Given, batch_ms: 0, retry_ms: None)
+
+/// Repeats every unacknowledged value until the neighbour confirms it.
+pub const REPAIRED: Config = Config(overlay: Given, batch_ms: 0, retry_ms: Some(500))
+
+/// Repair over a hub: two hops reach every node.
+pub const FAST: Config = Config(overlay: Tree(24), batch_ms: 0, retry_ms: Some(500))
+
+/// Repair over a hub, with values collected into shared messages.
+pub const BATCHED: Config = Config(overlay: Tree(24), batch_ms: 250, retry_ms: Some(1000))
+
+pub type Body =
+    Topology(List[(String, List[String])])
+    | TopologyOk
+    | Broadcast(i64)
+    | BroadcastOk
+    | Read
+    | ReadOk(List[i64])
+    | Gossip(List[i64])
+    | GossipOk
+
+/// `Sent` names the neighbour and the values one gossip message carried.
+pub type Note: key + send = Sent(u64, List[i64]) | Flush
+
+pub type Neighbour: key + send {
+    id: String,
+    /// Values this neighbour still has to confirm and no message is carrying.
+    owed: List[i64]
+}
+
+pub type State: send {
+    config: Config,
+    seen: Map[i64, ()],
+    /// Every value in arrival order.
+    values: List[i64],
+    neighbours: List[Neighbour],
+    flushing: bool,
+    /// Gossip messages sent again after no acknowledgement arrived.
+    retries: u64
+}
+
+type Node = maelstrom.node.Node[Body, Note]
+
+pub fn new(config: Config) -> State {
+    State(
+        config,
+        seen: map.new(),
+        values: list.new(),
+        neighbours: list.new(),
+        flushing: false,
+        retries: 0,
+    )
+}
+
+fn connect(mut s: State, ids: List[String]) {
+    let mut next: List[Neighbour] = list.new()
+    for id in ids {
+        list.push(mut next, Neighbour(id: clone(id), owed: clone(s.values)))
+    }
+    s.neighbours = take next
+}
+
+fn tree(n: Node, children: u64) -> List[String] {
+    let ids = maelstrom.node.cluster(n)
+    let me = maelstrom.node.index(n)
+    let mut out: List[String] = list.new()
+    if me > 0 {
+        list.push(mut out, clone(ids[(me - 1) / children]))
+    }
+    for i in me * children + 1 .. order.min(me * children + children + 1, list.len(ids)) {
+        list.push(mut out, clone(ids[i]))
+    }
+    out
+}
+
+fn learn(mut s: State, value: i64, from: String) -> bool {
+    if option.is_some(map.get(s.seen, value)) {
+        return false
+    }
+    map.insert(mut s.seen, value, ())
+    list.push(mut s.values, value)
+    for i in 0 .. list.len(s.neighbours) {
+        if s.neighbours[i].id != from {
+            list.push(mut s.neighbours[i].owed, value)
+        }
+    }
+    true
+}
+
+fn flush(mut s: State, mut n: Node) {
+    for i in 0 .. list.len(s.neighbours) {
+        if list.is_empty(s.neighbours[i].owed) {
+            continue
+        }
+        let values = replace(mut s.neighbours[i].owed, list.new())
+        let to = clone(s.neighbours[i].id)
+        match s.config.retry_ms {
+            Some(
+                ms,
+            ) => maelstrom.node.call(mut n, to, Gossip(clone(values)), ms, Sent(i, take values)),
+            None => maelstrom.node.send(mut n, to, Gossip(take values)),
+        }
+    }
+}
+
+fn schedule(mut s: State, mut n: Node) {
+    if s.config.batch_ms == 0 {
+        flush(mut s, mut n)
+    } else if !s.flushing {
+        s.flushing = true
+        maelstrom.node.wake_after(mut n, s.config.batch_ms, Flush)
+    }
+}
+
+fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
+    match e {
+        Started => {
+            if let Tree(children) = s.config.overlay {
+                let ids = tree(n, children)
+                connect(mut s, ids)
+            }
+        },
+        Asked(request, Topology(take entries)) => {
+            if let Given = s.config.overlay {
+                for (id, ids) in entries {
+                    if id == maelstrom.node.id(n) {
+                        connect(mut s, ids)
+                    }
+                }
+                schedule(mut s, mut n)
+            }
+            maelstrom.node.reply(mut n, request, TopologyOk)
+        },
+        Asked(request, Broadcast(value)) => {
+            if learn(mut s, value, request.from) {
+                schedule(mut s, mut n)
+            }
+            maelstrom.node.reply(mut n, request, BroadcastOk)
+        },
+        Asked(request, Read) => maelstrom.node.reply(mut n, request, ReadOk(clone(s.values))),
+        Asked(request, Gossip(take values)) => {
+            let mut fresh = false
+            for value in values {
+                fresh = learn(mut s, value, request.from) || fresh
+            }
+            maelstrom.node.reply(mut n, request, GossipOk)
+            if fresh {
+                schedule(mut s, mut n)
+            }
+        },
+        Failed(Sent(to, take values), _) => {
+            s.retries += 1
+            for value in values {
+                list.push(mut s.neighbours[to].owed, value)
+            }
+            schedule(mut s, mut n)
+        },
+        Woke(Flush) => {
+            s.flushing = false
+            flush(mut s, mut n)
+        },
+        _ => (),
+    }
+}
+
+fn integers(body: std.json.Json, key: String) -> Result[List[i64], maelstrom.node.Problem] {
+    let items = std.json.array_field(body, key) ?=> Field
+    let mut out: List[i64] = list.new()
+    for i in 0 .. option.unwrap(std.json.array_len(items)) {
+        let Some(x) = std.json.as_i64(option.unwrap(std.json.array_get(items, i))) else {
+            return Error(Field(UnexpectedKind))
+        }
+        list.push(mut out, x)
+    }
+    Ok(take out)
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    if kind == "topology" {
+        let entries = std.json.object_field(body, "topology") ?=> Field
+        let Obj(members) = entries else {
+            return Error(Field(NotObject))
+        }
+        let mut out: List[(String, List[String])] = list.new()
+        for m in members {
+            let id = clone(text.as_string(m.key))
+            let ids = maelstrom.node.texts(entries, id)?
+            list.push(mut out, (take id, take ids))
+        }
+        Ok(Topology(take out))
+    } else if kind == "broadcast" {
+        Ok(Broadcast(std.json.i64_field(body, "message") ?=> Field))
+    } else if kind == "read" {
+        Ok(Read)
+    } else if kind == "gossip" {
+        Ok(Gossip(integers(body, "messages")?))
+    } else if kind == "gossip_ok" {
+        Ok(GossipOk)
+    } else {
+        Error(Unsupported)
+    }
+}
+
+fn encode_integers(mut b: std.json.Builder, values: List[i64]) {
+    std.json.builder_field_array(mut b, "messages")
+    for value in values {
+        std.json.builder_i64(mut b, value)
+    }
+    std.json.end_array(mut b)
+}
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    let kind = match body {
+        Topology(_) => "topology",
+        TopologyOk => "topology_ok",
+        Broadcast(_) => "broadcast",
+        BroadcastOk => "broadcast_ok",
+        Read => "read",
+        ReadOk(_) => "read_ok",
+        Gossip(_) => "gossip",
+        GossipOk => "gossip_ok",
+    }
+    std.json.builder_field_str(mut b, "type", kind)
+    match body {
+        Broadcast(value) => std.json.builder_field_i64(mut b, "message", value),
+        ReadOk(values) | Gossip(values) => encode_integers(mut b, values),
+        _ => (),
+    }
+}
+
+pub fn program() -> maelstrom.node.Program[State, Body, Note] {
+    maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
+}

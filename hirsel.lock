@@ -1,0 +1,72 @@
+// hirsel.lock: written by hirsel; do not edit.
+pkg_v1.Lock(
+    packages: [
+        ("local/broadcast@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/broadcast",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/broadcast_batched@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/broadcast_batched",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/broadcast_fast@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/broadcast_fast",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/echo@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/echo",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
+        ("local/glomers@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "packages/glomers",
+            ),
+            edges: ["local/maelstrom@0", "std@1"],
+        )),
+        ("local/glomers_laws@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "laws",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom@0", "local/maelstrom_sim@0", "std@1"],
+        )),
+        ("local/maelstrom@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "packages/maelstrom",
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/maelstrom_sim@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "packages/maelstrom_sim",
+            ),
+            edges: ["local/maelstrom@0", "std@1"],
+        )),
+        ("local/maelstrom_stdio@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "packages/maelstrom_stdio",
+            ),
+            edges: ["local/maelstrom@0", "std@1"],
+        )),
+        ("std@1", LockRow(
+            kind: Toolchain,
+            edges: [],
+        )),
+    ],
+)

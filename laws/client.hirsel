@@ -1,0 +1,56 @@
+// What a client of the simulated cluster can see, shared by the laws.
+
+pub fn config(seed: u64, nodes: u64) -> maelstrom_sim.cluster.Config {
+    maelstrom_sim.cluster.Config(
+        seed,
+        nodes,
+        latency_ms: 10,
+        jitter_ms: 20,
+        loss_percent: 0,
+        schedule: None,
+    )
+}
+
+/// The type of an operation's reply, or `None` when its outcome is unknown.
+pub fn kind(op: maelstrom_sim.cluster.Operation) -> Option[String] {
+    let Some((_, body)) = op.answer else {
+        return None
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        Some(option.unwrap(result.ok(std.json.text_field(doc, "type"))))
+    }
+}
+
+/// The integers in an array member of an operation's reply.
+pub fn integers(op: maelstrom_sim.cluster.Operation, key: String) -> Option[List[i64]] {
+    let Some((_, body)) = op.answer else {
+        return None
+    }
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        let Ok(items) = std.json.array_field(doc, key) else {
+            return None
+        }
+        let mut out: List[i64] = list.new()
+        for i in 0 .. option.unwrap(std.json.array_len(items)) {
+            let item = option.unwrap(std.json.array_get(items, i))
+            list.push(mut out, option.unwrap(std.json.as_i64(item)))
+        }
+        Some(take out)
+    }
+}
+
+/// An integer member of a JSON object.
+pub fn integer(body: String, key: String) -> Option[i64] {
+    region r {
+        let Ok(doc) = std.json.parse(r, body) else {
+            fail("a body is not JSON: \(body)")
+        }
+        result.ok(std.json.i64_field(doc, key))
+    }
+}

@@ -1,0 +1,18 @@
+pkg_v1.Package(
+    name: "local/glomers_laws",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    charge: ChargeV1,
+    sources: [
+        ("protocol.hirsel", "protocol"),
+        ("client.hirsel", "client"),
+        ("broadcast.hirsel", "broadcast"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("maelstrom", Path(package: "local/maelstrom", major: 0, path: "../packages/maelstrom", authority: [])),
+        ("maelstrom_sim", Path(package: "local/maelstrom_sim", major: 0, path: "../packages/maelstrom_sim", authority: [])),
+        ("glomers", Path(package: "local/glomers", major: 0, path: "../packages/glomers", authority: [])),
+    ],
+    tests: Some(Tests(sources: [], root_limit: Some(268435456), grants: [], runs: [])),
+)

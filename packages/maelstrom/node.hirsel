@@ -1,0 +1,402 @@
+/// Maelstrom's error codes that callers branch on.
+pub const TIMEOUT: u64 = 0
+
+pub const NOT_SUPPORTED: u64 = 10
+
+pub const TEMPORARILY_UNAVAILABLE: u64 = 11
+
+pub const MALFORMED_REQUEST: u64 = 12
+
+pub const CRASH: u64 = 13
+
+pub const KEY_DOES_NOT_EXIST: u64 = 20
+
+pub const PRECONDITION_FAILED: u64 = 22
+
+/// Why a body could not be decoded.
+pub type Problem: send = Unsupported | Field(std.json.FieldError) | Invalid(String)
+
+/// Translates one program's bodies. `encode` writes `type` and the body's own
+/// members into an open object. The node adds `msg_id` and `in_reply_to`.
+pub type Codec[B] {
+    encode: fn(B, mut std.json.Builder),
+    decode: fn(String, std.json.Json) -> Result[B, Problem]
+}
+
+/// Who asked, and the message ID a reply must name.
+pub type Request: key + send {
+    from: String,
+    id: Option[u64]
+}
+
+/// How a call ended without a reply body.
+pub type Failure: key + send = Expired | Refused(u64, String)
+
+/// Everything a program reacts to. `C` is the program's own note about the call
+/// it made or the timer it set.
+pub type Event[B, C] = Started | Asked(Request, B) | Answered(C, B) | Failed(C, Failure) | Woke(C)
+
+/// A state machine. `on` may only change its state and use the node's outbox.
+pub type Program[S, B, C] {
+    codec: Codec[B],
+    on: fn(mut S, mut Node[B, C], take Event[B, C])
+}
+
+/// One complete outgoing line, without its line feed.
+pub type Outgoing: send {
+    to: String,
+    line: String
+}
+
+type Waiting[C] = Call(C) | Timer(C)
+
+type Incoming[B] {
+    from: String,
+    to: String,
+    id: Option[u64],
+    reply_to: Option[u64],
+    content: Content[B]
+}
+
+type Content[
+    B,
+] = Init(String, List[String]) | ErrorBody(u64, String) | Body(B) | Undecodable(Problem)
+
+/// Identity, correlation, timers and the outbox of one node. It performs no I/O
+/// and reads no clock.
+pub opaque type Node[B, C] {
+    codec: Codec[B],
+    id: String,
+    peers: List[String],
+    started: bool,
+    now_ms: u64,
+    next_id: u64,
+    waiting: Map[u64, Waiting[C]],
+    due: Heap[(u64, u64)],
+    outbox: List[Outgoing],
+    log: List[String]
+}
+
+pub fn new[B, C](codec: Codec[B]) -> Node[B, C] {
+    Node(
+        codec,
+        id: string.new(),
+        peers: list.new(),
+        started: false,
+        now_ms: 0,
+        next_id: 1,
+        waiting: map.new(),
+        due: heap.new(),
+        outbox: list.new(),
+        log: list.new(),
+    )
+}
+
+pub fn id[B, C](n: Node[B, C]) -> View[String] in n noalloc {
+    n.id
+}
+
+/// Every node in the cluster, in Maelstrom's order, including this one.
+pub fn cluster[B, C](n: Node[B, C]) -> View[List[String]] in n noalloc {
+    n.peers
+}
+
+/// This node's position in the cluster.
+pub fn index[B, C](n: Node[B, C]) -> u64 noalloc {
+    for i in 0 .. list.len(n.peers) {
+        if n.peers[i] == n.id {
+            return i
+        }
+    }
+    0
+}
+
+pub fn now_ms[B, C](n: Node[B, C]) -> u64 noalloc {
+    n.now_ms
+}
+
+/// How many calls still await a reply or their deadline.
+pub fn outstanding[B, C](n: Node[B, C]) -> u64 noalloc {
+    let mut count: u64 = 0
+    for (_, w) in n.waiting {
+        if let Call(_) = w {
+            count += 1
+        }
+    }
+    count
+}
+
+/// Whether the operation certainly did not happen.
+pub fn definite(f: Failure) -> bool noalloc {
+    match f {
+        Expired => false,
+        Refused(code, _) => code != TIMEOUT && code != CRASH,
+    }
+}
+
+fn post[B, C](mut n: Node[B, C], to: String, body: B, msg_id: Option[u64], reply_to: Option[u64]) {
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    n.codec.encode(body, mut b)
+    if let Some(id) = msg_id {
+        std.json.builder_field_u64(mut b, "msg_id", id)
+    }
+    if let Some(id) = reply_to {
+        std.json.builder_field_u64(mut b, "in_reply_to", id)
+    }
+    std.json.end_object(mut b)
+    let text = std.json.finish_builder(take b)
+    enclose(mut n, to, text)
+}
+
+fn enclose[B, C](mut n: Node[B, C], to: String, body: String) {
+    let mut line = string.with_capacity(string.byte_len(body) + 48)
+    string.push(mut line, "{\"src\":")
+    std.json.push_quoted(mut line, n.id)
+    string.push(mut line, ",\"dest\":")
+    std.json.push_quoted(mut line, to)
+    string.push(mut line, ",\"body\":")
+    string.push(mut line, body)
+    string.push(mut line, "}")
+    list.push(mut n.outbox, Outgoing(to: clone(to), line: take line))
+}
+
+/// Sends a message that expects no reply.
+pub fn send[B, C](mut n: Node[B, C], to: String, body: B) {
+    post(mut n, to, body, None, None)
+}
+
+/// Answers a request. A request without a message ID gets no answer.
+pub fn reply[B, C](mut n: Node[B, C], r: Request, body: B) {
+    if let Some(id) = r.id {
+        post(mut n, r.from, body, None, Some(id))
+    }
+}
+
+/// Answers a request with a Maelstrom error. Codes 0 and 13 leave the outcome
+/// unknown. Every other code promises that the operation did not happen.
+pub fn refuse[B, C](mut n: Node[B, C], r: Request, code: u64, reason: String) {
+    let Some(id) = r.id else {
+        return
+    }
+    let mut b = std.json.builder()
+    std.json.begin_object(mut b)
+    std.json.builder_field_str(mut b, "type", "error")
+    std.json.builder_field_u64(mut b, "in_reply_to", id)
+    std.json.builder_field_u64(mut b, "code", code)
+    std.json.builder_field_str(mut b, "text", reason)
+    std.json.end_object(mut b)
+    let text = std.json.finish_builder(take b)
+    enclose(mut n, r.from, text)
+}
+
+fn wait[B, C](mut n: Node[B, C], after_ms: u64, take w: Waiting[C]) -> u64 {
+    let id = n.next_id
+    n.next_id += 1
+    map.insert(mut n.waiting, id, take w)
+    heap.push(mut n.due, (n.now_ms + after_ms, id))
+    id
+}
+
+/// Sends a request. `note` comes back once: in `Answered`, or in `Failed` when
+/// the peer refuses or `timeout_ms` passes. A reply after that is dropped.
+pub fn call[B, C](mut n: Node[B, C], to: String, body: B, timeout_ms: u64, take note: C) {
+    let id = wait(mut n, timeout_ms, Call(take note))
+    post(mut n, to, body, Some(id), None)
+}
+
+/// Delivers `Woke(note)` once, `after_ms` from now.
+pub fn wake_after[B, C](mut n: Node[B, C], after_ms: u64, take note: C) {
+    let _ = wait(mut n, after_ms, Timer(take note))
+}
+
+/// Adds a line for standard error.
+pub fn log[B, C](mut n: Node[B, C], take line: String) {
+    list.push(mut n.log, take line)
+}
+
+/// The next instant at which `advance` has work.
+pub fn next_wake[B, C](mut n: Node[B, C]) -> Option[u64] {
+    loop {
+        let Some((at, id)) = heap.peek(n.due) else {
+            return None
+        }
+        if option.is_some(map.get(n.waiting, id)) {
+            return Some(at)
+        }
+        let _ = heap.pop(mut n.due)
+    }
+}
+
+/// Expires calls and fires timers due at `now_ms`, in deadline order.
+pub fn advance[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], now_ms: u64) {
+    n.now_ms = order.max(n.now_ms, now_ms)
+    while let Some(at) = next_wake(mut n) {
+        if at > n.now_ms {
+            return
+        }
+        let Some((_, id)) = heap.pop(mut n.due) else {
+            return
+        }
+        match map.remove(mut n.waiting, id) {
+            Some(Call(take note)) => p.on(mut s, mut n, Failed(take note, Expired)),
+            Some(Timer(take note)) => p.on(mut s, mut n, Woke(take note)),
+            None => (),
+        }
+    }
+}
+
+/// Handles one input line at `now_ms`.
+pub fn receive[S, B, C](
+    p: Program[S, B, C],
+    mut s: S,
+    mut n: Node[B, C],
+    now_ms: u64,
+    line: String,
+) {
+    n.now_ms = order.max(n.now_ms, now_ms)
+    match decode(n.codec, line) {
+        Ok(take m) => accept(p, mut s, mut n, take m),
+        Error(reason) => log(mut n, "dropped a malformed message (\(reason)): \(line)"),
+    }
+}
+
+fn decode[B](codec: Codec[B], line: String) -> Result[Incoming[B], String] {
+    region r {
+        let doc = std.json.parse(r, line) ?=> |_| "not JSON"
+        let from = std.json.text_field(doc, "src") ?=> |_| "no src"
+        let to = std.json.text_field(doc, "dest") ?=> |_| "no dest"
+        let body = std.json.object_field(doc, "body") ?=> |_| "no body"
+        let kind = std.json.text_field(body, "type") ?=> |_| "no type"
+        let id = std.json.opt_u64_field(body, "msg_id") ?=> |_| "bad msg_id"
+        let reply_to = std.json.opt_u64_field(body, "in_reply_to") ?=> |_| "bad in_reply_to"
+        let content: Content[B] = if kind == "init" {
+            match init(body) {
+                Ok((take me, take peers)) => Init(take me, take peers),
+                Error(take e) => Undecodable(take e),
+            }
+        } else if kind == "error" {
+            match error_body(body) {
+                Ok((code, take reason)) => ErrorBody(code, take reason),
+                Error(take e) => Undecodable(take e),
+            }
+        } else {
+            match codec.decode(kind, body) {
+                Ok(take b) => Body(take b),
+                Error(take e) => Undecodable(take e),
+            }
+        }
+        Ok(Incoming(from: take from, to: take to, id, reply_to, content: take content))
+    }
+}
+
+fn init(body: std.json.Json) -> Result[(String, List[String]), Problem] {
+    let me = std.json.text_field(body, "node_id") ?=> Field
+    Ok((take me, texts(body, "node_ids")?))
+}
+
+fn error_body(body: std.json.Json) -> Result[(u64, String), Problem] {
+    let code = std.json.u64_field(body, "code") ?=> Field
+    let reason = std.json.opt_text_field(body, "text") ?=> Field
+    Ok((code, option.unwrap_or(take reason, "")))
+}
+
+/// Reads a member holding an array of strings.
+pub fn texts(body: std.json.Json, key: String) -> Result[List[String], Problem] {
+    let items = std.json.array_field(body, key) ?=> Field
+    let mut out: List[String] = list.new()
+    for i in 0 .. option.unwrap(std.json.array_len(items)) {
+        let Some(s) = std.json.as_text(option.unwrap(std.json.array_get(items, i))) else {
+            return Error(Field(UnexpectedKind))
+        }
+        list.push(mut out, clone(s))
+    }
+    Ok(take out)
+}
+
+/// The compact JSON text of a member whose shape the program does not inspect.
+pub fn raw(body: std.json.Json, key: String) -> Result[String, Problem] {
+    let Some(x) = std.json.field(body, key) else {
+        return Error(Field(MissingField))
+    }
+    let mut out = string.new()
+    std.json.push_json(mut out, x)
+    Ok(take out)
+}
+
+fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Incoming[B]) {
+    let Incoming(from: take from, to: take to, id, reply_to, content: take content) = m
+    if !n.started {
+        // Until `init` names this node, answer as whoever was addressed.
+        n.id = take to
+    }
+    if let Some(call) = reply_to {
+        let awaited = match map.get(n.waiting, call) {
+            Some(Call(_)) => true,
+            _ => false,
+        }
+        if !awaited {
+            return
+        }
+        let Some(Call(take note)) = map.remove(mut n.waiting, call) else {
+            return
+        }
+        match content {
+            Body(take b) => p.on(mut s, mut n, Answered(take note, take b)),
+            ErrorBody(
+                code,
+                take reason,
+            ) => p.on(mut s, mut n, Failed(take note, Refused(code, take reason))),
+            _ => {
+                log(mut n, "undecodable reply from \(from)")
+                p.on(mut s, mut n, Failed(take note, Refused(CRASH, "undecodable reply")))
+            },
+        }
+        return
+    }
+    let request = Request(from: take from, id)
+    match content {
+        Init(take me, take peers) => {
+            if n.started {
+                refuse(mut n, request, PRECONDITION_FAILED, "already initialized")
+                return
+            }
+            n.id = take me
+            n.peers = take peers
+            n.started = true
+            let mut b = std.json.builder()
+            std.json.begin_object(mut b)
+            std.json.builder_field_str(mut b, "type", "init_ok")
+            std.json.builder_field_opt_u64(mut b, "in_reply_to", id)
+            std.json.end_object(mut b)
+            let text = std.json.finish_builder(take b)
+            enclose(mut n, request.from, text)
+            p.on(mut s, mut n, Started)
+        },
+        Body(take b) => {
+            if !n.started {
+                refuse(mut n, request, TEMPORARILY_UNAVAILABLE, "not initialized")
+                return
+            }
+            p.on(mut s, mut n, Asked(take request, take b))
+        },
+        Undecodable(
+            Unsupported,
+        ) => refuse(mut n, request, NOT_SUPPORTED, "unsupported message type"),
+        Undecodable(_) => refuse(mut n, request, MALFORMED_REQUEST, "malformed request"),
+        ErrorBody(
+            _,
+            take reason,
+        ) => log(mut n, "uncorrelated error from \(request.from): \(reason)"),
+    }
+}
+
+/// Takes the lines sent since the last call, in order.
+pub fn take_outbox[B, C](mut n: Node[B, C]) -> List[Outgoing] {
+    replace(mut n.outbox, list.new())
+}
+
+/// Takes the log lines written since the last call.
+pub fn take_log[B, C](mut n: Node[B, C]) -> List[String] {
+    replace(mut n.log, list.new())
+}

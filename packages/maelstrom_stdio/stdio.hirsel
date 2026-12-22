@@ -1,0 +1,92 @@
+pub type Error = Input(stdin.StdinError) | Output(WriteError)
+
+const NS_PER_MS: u64 = 1000000
+
+/// Runs `p` until standard input ends. One task waits for the next line or the
+/// next deadline, so a node keeps receiving while its calls are outstanding.
+/// Each batch of replies is written as complete lines in one flushed write.
+pub fn run[S, B, C](
+    input: Stdin,
+    output: Stdout,
+    errors: Stderr,
+    c: Clock,
+    p: maelstrom.node.Program[S, B, C],
+    take state: S,
+) -> Result[(), Error] waits {
+    let mut s = take state
+    let mut n: maelstrom.node.Node[B, C] = maelstrom.node.new(p.codec)
+    let mut buffer: Bytes = list.with_capacity(65536)
+    loop {
+        let until = match maelstrom.node.next_wake(mut n) {
+            Some(at) => At(c, at * NS_PER_MS),
+            None => Never,
+        }
+        let ended = match stdin.read(input, mut buffer, until) {
+            Ok(count) => count == 0,
+            Error(TimedOut) => false,
+            Error(e) => return Error(Input(e)),
+        }
+        let now = host.mono_ns(c) / NS_PER_MS
+        let used = lines(p, mut s, mut n, now, buffer)
+        if ended && used < list.len(buffer) {
+            line(p, mut s, mut n, now, list.slice(buffer, used, list.len(buffer)))
+        }
+        list.drop_prefix(mut buffer, used)
+        maelstrom.node.advance(p, mut s, mut n, now)
+        flush(mut n, output, errors)?
+        if ended {
+            return Ok(())
+        }
+    }
+}
+
+fn lines[S, B, C](
+    p: maelstrom.node.Program[S, B, C],
+    mut s: S,
+    mut n: maelstrom.node.Node[B, C],
+    now: u64,
+    buffer: Bytes,
+) -> u64 {
+    let mut start: u64 = 0
+    while let Some(end) = list.find_byte(buffer, start, list.len(buffer), b'\n') {
+        line(p, mut s, mut n, now, list.slice(buffer, start, end))
+        start = end + 1
+    }
+    start
+}
+
+fn line[S, B, C](
+    p: maelstrom.node.Program[S, B, C],
+    mut s: S,
+    mut n: maelstrom.node.Node[B, C],
+    now: u64,
+    bytes_in: Bytes,
+) {
+    match string.from_utf8(clone(bytes_in)) {
+        Ok(take text) => {
+            if !string.is_empty(string.trim(text)) {
+                maelstrom.node.receive(p, mut s, mut n, now, text)
+            }
+        },
+        Error(_) => maelstrom.node.log(mut n, "dropped a line that is not UTF-8"),
+    }
+}
+
+fn flush[B, C](
+    mut n: maelstrom.node.Node[B, C],
+    output: Stdout,
+    errors: Stderr,
+) -> Result[(), Error] waits {
+    let mut text = string.new()
+    for m in maelstrom.node.take_outbox(mut n) {
+        string.push(mut text, m.line)
+        string.push(mut text, "\n")
+    }
+    if !string.is_empty(text) {
+        stdout.write(output, text) ?=> Output
+    }
+    for entry in maelstrom.node.take_log(mut n) {
+        stderr.write(errors, "\(entry)\n") ?=> Output
+    }
+    Ok(())
+}

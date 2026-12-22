@@ -1,0 +1,128 @@
+/// `Sequential` may answer from the past, but never from before what the same
+/// client last saw. `Linearizable` always answers from the latest state.
+pub type Consistency: plain + key + send = Sequential | Linearizable
+
+/// How many states a sequential service can still answer from. Maelstrom keeps
+/// the same number.
+pub const HISTORY: u64 = 32
+
+type Version: send {
+    key: String,
+    value: String
+}
+
+/// A key-value service with the semantics of Maelstrom's `seq-kv` or `lin-kv`.
+/// Version `v` is the state after the first `v` writes.
+pub opaque type Service: send {
+    consistency: Consistency,
+    writes: List[Version],
+    seen: Map[String, u64]
+}
+
+type Outcome = Found(String) | Changed(String, String) | Same | Refused(u64, String)
+
+pub fn new(consistency: Consistency) -> Service {
+    Service(consistency, writes: list.new(), seen: map.new())
+}
+
+fn lookup(s: Service, version: u64, key: String) -> Option[String] {
+    let mut i = version
+    while i > 0 {
+        i -= 1
+        if s.writes[i].key == key {
+            return Some(clone(s.writes[i].value))
+        }
+    }
+    None
+}
+
+fn missing() -> Outcome {
+    Refused(maelstrom.node.KEY_DOES_NOT_EXIST, "key does not exist")
+}
+
+fn evaluate(s: Service, version: u64, op: maelstrom.kv.Op) -> Outcome {
+    match op {
+        Read(key) => match lookup(s, version, key) {
+            Some(take value) => Found(take value),
+            None => missing(),
+        },
+        Write(key, value) => match lookup(s, version, key) {
+            Some(old) if old == value => Same,
+            _ => Changed(clone(key), clone(value)),
+        },
+        Swap(key, from, to, create) => match lookup(s, version, key) {
+            Some(old) => if old != from {
+                Refused(maelstrom.node.PRECONDITION_FAILED, "current value \(old) is not \(from)")
+            } else if old == to {
+                Same
+            } else {
+                Changed(clone(key), clone(to))
+            },
+            None => if create {
+                Changed(clone(key), clone(to))
+            } else {
+                missing()
+            },
+        },
+    }
+}
+
+/// Applies `op` for `client`. `plan` chooses which past state answers.
+pub fn apply(
+    mut s: Service,
+    mut plan: std.sim.world.Plan,
+    client: String,
+    op: maelstrom.kv.Op,
+) -> Result[maelstrom.kv.Reply, (u64, String)] {
+    let last = list.len(s.writes)
+    let version = match s.consistency {
+        Linearizable => last,
+        Sequential => {
+            let seen = option.unwrap_or(option.copied(map.get(s.seen, client)), 0)
+            let oldest = order.max(seen, int.saturating_sub(last + 1, HISTORY))
+            oldest + std.sim.world.pick(mut plan, last - oldest + 1)
+        },
+    }
+    let mut outcome = evaluate(s, version, op)
+    let mut at = version
+    if let Changed(_, _) = outcome {
+        outcome = evaluate(s, last, op)
+        at = last
+    }
+    if let Changed(key, value) = outcome {
+        list.push(mut s.writes, Version(key: clone(key), value: clone(value)))
+        at = last + 1
+    }
+    map.insert(mut s.seen, clone(client), at)
+    match outcome {
+        Found(take value) => Ok(Value(take value)),
+        Changed(_, _) | Same => Ok(Done),
+        Refused(code, take reason) => Error((code, take reason)),
+    }
+}
+
+/// The latest value, for assertions that compare a client's view with the truth.
+pub fn latest(s: Service, key: String) -> Option[String] {
+    lookup(s, list.len(s.writes), key)
+}
+
+/// Decodes a request sent to a service.
+pub fn decode(body: std.json.Json) -> Result[maelstrom.kv.Op, maelstrom.node.Problem] {
+    let kind = std.json.text_field(body, "type") ?=> Field
+    let key = maelstrom.node.raw(body, "key")?
+    if kind == "read" {
+        Ok(Read(take key))
+    } else if kind == "write" {
+        Ok(Write(take key, maelstrom.node.raw(body, "value")?))
+    } else if kind == "cas" {
+        let create = std.json.opt_bool_field(body, "create_if_not_exists") ?=> Field
+        Ok(Swap(
+            take key,
+            maelstrom.node.raw(body, "from")?,
+            maelstrom.node.raw(body, "to")?,
+            option.unwrap_or(create, false),
+        ))
+    } else {
+        Error(Unsupported)
+    }
+}

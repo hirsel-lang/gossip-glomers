@@ -1,0 +1,182 @@
+// A program that asks a peer on a client's behalf, driven one line at a time.
+// The expected lines follow Maelstrom's protocol document.
+
+type Body = Fetch(i64) | Fetched(i64)
+
+type Note = Asked(maelstrom.node.Request, i64)
+
+fn encode(body: Body, mut b: std.json.Builder) {
+    let (kind, value) = match body {
+        Fetch(x) => ("fetch", x),
+        Fetched(x) => ("fetch_ok", x),
+    }
+    std.json.builder_field_str(mut b, "type", kind)
+    std.json.builder_field_i64(mut b, "x", value)
+}
+
+fn decode(kind: String, body: std.json.Json) -> Result[Body, maelstrom.node.Problem] {
+    let value = std.json.i64_field(body, "x") ?=> Field
+    if kind == "fetch" {
+        Ok(Fetch(value))
+    } else if kind == "fetch_ok" {
+        Ok(Fetched(value))
+    } else {
+        Error(Unsupported)
+    }
+}
+
+fn on(mut s: (), mut n: maelstrom.node.Node[Body, Note], take e: maelstrom.node.Event[Body, Note]) {
+    match e {
+        Asked(
+            take request,
+            Fetch(x),
+        ) => maelstrom.node.call(mut n, "peer", Fetch(x), 100, Asked(take request, x)),
+        Answered(Asked(request, _), Fetched(x)) => maelstrom.node.reply(mut n, request, Fetched(x)),
+        Failed(
+            Asked(request, _),
+            Expired,
+        ) => maelstrom.node.refuse(mut n, request, maelstrom.node.TIMEOUT, "peer is silent"),
+        Failed(
+            Asked(request, _),
+            Refused(code, reason),
+        ) => maelstrom.node.refuse(mut n, request, code, reason),
+        _ => (),
+    }
+}
+
+type Harness {
+    program: maelstrom.node.Program[(), Body, Note],
+    node: maelstrom.node.Node[Body, Note]
+}
+
+fn harness() -> Harness {
+    let program = maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
+    Harness(program, node: maelstrom.node.new(program.codec))
+}
+
+fn sent(mut h: Harness) -> List[String] {
+    let mut out: List[String] = list.new()
+    for take m in maelstrom.node.take_outbox(mut h.node) {
+        let Outgoing(line: take line, ..) = m
+        list.push(mut out, take line)
+    }
+    out
+}
+
+fn give(mut h: Harness, at_ms: u64, line: String) -> List[String] {
+    let mut unit = ()
+    maelstrom.node.receive(h.program, mut unit, mut h.node, at_ms, line)
+    sent(mut h)
+}
+
+fn pass_time(mut h: Harness, at_ms: u64) -> List[String] {
+    let mut unit = ()
+    maelstrom.node.advance(h.program, mut unit, mut h.node, at_ms)
+    sent(mut h)
+}
+
+const INIT: String =
+    "{\"src\":\"c0\",\"dest\":\"n1\",\"body\":{\"type\":\"init\",\"msg_id\":1,\"node_id\":\"n1\",\"node_ids\":[\"n1\"]}}"
+
+fn started() -> Harness {
+    let mut h = harness()
+    assert(
+        give(mut h, 0, INIT)
+            == [
+                "{\"src\":\"n1\",\"dest\":\"c0\",\"body\":{\"type\":\"init_ok\",\"in_reply_to\":1}}",
+            ],
+    )
+    h
+}
+
+fn fetch(client: String, id: u64, x: u64) -> String {
+    "{\"src\":\"\(client)\",\"dest\":\"n1\",\"body\":{\"type\":\"fetch\",\"x\":\(x),\"msg_id\":\(id)}}"
+}
+
+fn peer_reply(call: u64, x: u64) -> String {
+    "{\"src\":\"peer\",\"dest\":\"n1\",\"body\":{\"type\":\"fetch_ok\",\"x\":\(x),\"in_reply_to\":\(call)}}"
+}
+
+fn answer(client: String, id: u64, x: u64) -> String {
+    "{\"src\":\"n1\",\"dest\":\"\(client)\",\"body\":{\"type\":\"fetch_ok\",\"x\":\(x),\"in_reply_to\":\(id)}}"
+}
+
+@test
+fn replies_reach_the_client_that_asked_whatever_their_order() -> Result[(), ()] {
+    let mut h = started()
+    // Both clients use message ID 5.
+    let first = give(mut h, 1, fetch("c1", 5, 10))
+    let second = give(mut h, 2, fetch("c2", 5, 20))
+    assert(
+        first
+            == [
+                "{\"src\":\"n1\",\"dest\":\"peer\",\"body\":{\"type\":\"fetch\",\"x\":10,\"msg_id\":1}}",
+            ],
+    )
+    assert(
+        second
+            == [
+                "{\"src\":\"n1\",\"dest\":\"peer\",\"body\":{\"type\":\"fetch\",\"x\":20,\"msg_id\":2}}",
+            ],
+    )
+    assert(give(mut h, 3, peer_reply(2, 21)) == [answer("c2", 5, 21)])
+    assert(give(mut h, 4, peer_reply(1, 11)) == [answer("c1", 5, 11)])
+    // Duplicates and replies to calls never made are dropped.
+    assert(list.is_empty(give(mut h, 5, peer_reply(1, 11))))
+    assert(list.is_empty(give(mut h, 5, peer_reply(99, 1))))
+    assert(!option.is_some(maelstrom.node.next_wake(mut h.node)))
+    Ok(())
+}
+
+@test
+fn a_call_expires_once_and_its_late_reply_is_dropped() -> Result[(), ()] {
+    let mut h = started()
+    let _ = give(mut h, 10, fetch("c1", 5, 10))
+    assert(maelstrom.node.next_wake(mut h.node) == Some(110))
+    assert(list.is_empty(pass_time(mut h, 109)))
+    let expired =
+        "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":5,\"code\":0,\"text\":\"peer is silent\"}}"
+    assert(pass_time(mut h, 110) == [expired])
+    assert(list.is_empty(give(mut h, 111, peer_reply(1, 11))))
+    assert(list.is_empty(pass_time(mut h, 1000)))
+    Ok(())
+}
+
+@test
+fn bad_input_is_answered_when_it_can_be_and_never_stops_the_node() -> Result[(), ()] {
+    let mut h = harness()
+    let early = give(mut h, 0, fetch("c1", 1, 1))
+    assert(
+        early
+            == [
+                "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":1,\"code\":11,\"text\":\"not initialized\"}}",
+            ],
+    )
+    let _ = give(mut h, 0, INIT)
+    for line in ["", "{", "[]", "{\"src\":\"c1\"}", "{\"src\":\"c1\",\"body\":{\"msg_id\":1}}"] {
+        assert(list.is_empty(give(mut h, 1, line)))
+    }
+    assert(
+        give(
+            mut h,
+            2,
+            "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"fetch\",\"x\":\"?\",\"msg_id\":3}}",
+        )
+            == [
+                "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":3,\"code\":12,\"text\":\"malformed request\"}}",
+            ],
+    )
+    assert(
+        give(
+            mut h,
+            2,
+            "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"type\":\"nap\",\"x\":1,\"msg_id\":4}}",
+        )
+            == [
+                "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"error\",\"in_reply_to\":4,\"code\":10,\"text\":\"unsupported message type\"}}",
+            ],
+    )
+    let _ = give(mut h, 3, fetch("c1", 6, 10))
+    assert(give(mut h, 4, peer_reply(1, 11)) == [answer("c1", 6, 11)])
+    Ok(())
+}

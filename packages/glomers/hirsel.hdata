@@ -1,0 +1,15 @@
+pkg_v1.Package(
+    name: "local/glomers",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    description: Some("The Gossip Glomers protocols as state machines."),
+    charge: ChargeV1,
+    sources: [
+        ("echo.hirsel", "echo"),
+        ("broadcast.hirsel", "broadcast"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("maelstrom", Path(package: "local/maelstrom", major: 0, path: "../maelstrom", authority: [])),
+    ],
+)

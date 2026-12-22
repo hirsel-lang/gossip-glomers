@@ -1,0 +1,15 @@
+pkg_v1.Package(
+    name: "local/maelstrom_sim",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    description: Some("A deterministic, replayable Maelstrom network for node state machines."),
+    charge: ChargeV1,
+    sources: [
+        ("services.hirsel", "services"),
+        ("cluster.hirsel", "cluster"),
+    ],
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("maelstrom", Path(package: "local/maelstrom", major: 0, path: "../maelstrom", authority: [])),
+    ],
+)

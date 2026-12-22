@@ -1,0 +1,54 @@
+/// The services Maelstrom runs beside the nodes.
+pub const SEQUENTIAL: String = "seq-kv"
+
+pub const LINEARIZABLE: String = "lin-kv"
+
+/// One request to a key-value service. Values are compact JSON text. `Swap`
+/// holds the key, the expected value, the new value, and whether a missing key
+/// is created.
+pub type Op: key + send = Read(String) | Write(String, String) | Swap(String, String, String, bool)
+
+pub type Reply: key + send = Value(String) | Done
+
+fn text(mut b: std.json.Builder, key: String, value: String) {
+    std.json.builder_field_str(mut b, key, value)
+}
+
+fn json(mut b: std.json.Builder, key: String, value: String) {
+    if let Error(_) = std.json.builder_field_raw(mut b, key, value) {
+        fail("kv: a value is not JSON")
+    }
+}
+
+/// Writes a request's `type` and members into an open object.
+pub fn encode(op: Op, mut b: std.json.Builder) {
+    match op {
+        Read(key) => {
+            text(mut b, "type", "read")
+            text(mut b, "key", key)
+        },
+        Write(key, value) => {
+            text(mut b, "type", "write")
+            text(mut b, "key", key)
+            json(mut b, "value", value)
+        },
+        Swap(key, from, to, create) => {
+            text(mut b, "type", "cas")
+            text(mut b, "key", key)
+            json(mut b, "from", from)
+            json(mut b, "to", to)
+            std.json.builder_field_bool(mut b, "create_if_not_exists", create)
+        },
+    }
+}
+
+/// Decodes a reply, or returns `Unsupported` for a type the services never send.
+pub fn decode(kind: String, body: std.json.Json) -> Result[Reply, node.Problem] {
+    if kind == "read_ok" {
+        Ok(Value(node.raw(body, "value")?))
+    } else if kind == "write_ok" || kind == "cas_ok" {
+        Ok(Done)
+    } else {
+        Error(Unsupported)
+    }
+}
