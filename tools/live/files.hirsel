@@ -41,13 +41,21 @@ pub fn respond(root: Dir, path: String) -> Result[std.http.Response, std.http.Ha
     let Some(take name) = place(path) else {
         return std.http.response(404, b"", false)
     }
-    let Ok(Stat(kind: File, size, modified_ns, ..)) = std.dir.stat(root, name) else {
+    let Ok(Stat(kind: File, size, modified_ns, inode)) = std.dir.stat(root, name) else {
         return std.http.response(404, b"", false)
     }
     let kind = media(name)
     let mut response = std.http.response_file(
         200,
-        std.http_writer.FileSpan(root, path: take name, size, modified_ns, offset: 0, length: size),
+        std.http_writer.FileSpan(
+            root,
+            path: take name,
+            size,
+            modified_ns,
+            inode,
+            offset: 0,
+            length: size,
+        ),
     )?
     std.http.header(mut response, b"Content-Type", std.http.copy_bytes(string.as_bytes(kind)))?
     std.http.header(mut response, b"Cache-Control", b"no-cache")?
