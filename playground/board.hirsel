@@ -1,0 +1,354 @@
+// Two clusters and one timeline. Everything the page shows is read from here,
+// and going back in time replays the timeline from the start.
+
+pub type Cluster = maelstrom_sim.cluster.Cluster[
+    glomers.broadcast.State,
+    glomers.broadcast.Body,
+    glomers.broadcast.Note,
+]
+
+pub const NODES: u64 = 25
+
+pub const SIDE: u64 = 5
+
+/// The end of the timeline.
+pub const END_MS: u64 = 60000
+
+/// Something the viewer did. `lane` is `None` when both clusters get it.
+pub type Act: key + send {
+    at_ms: u64,
+    lane: Option[u64],
+    what: maelstrom_sim.cluster.Input
+}
+
+pub type Lane {
+    cluster: Cluster,
+    /// How long the latest value took to reach every node.
+    took_ms: Option[u64]
+}
+
+pub type Lab {
+    seed: u64,
+    now_ms: u64,
+    acts: List[Act],
+    /// How many acts have been applied.
+    done: u64,
+    lanes: List[Lane]
+}
+
+/// Lane 0 repeats over a grid. Lane 1 batches over a hub.
+fn strategy(lane: u64) -> glomers.broadcast.Config {
+    if lane == 0 {
+        glomers.broadcast.REPAIRED
+    } else {
+        glomers.broadcast.BATCHED
+    }
+}
+
+/// The nodes above, below, left and right of `i`.
+pub fn grid(i: u64) -> List[u64] {
+    let mut out: List[u64] = list.new()
+    if i >= SIDE {
+        list.push(mut out, i - SIDE)
+    }
+    if i + SIDE < NODES {
+        list.push(mut out, i + SIDE)
+    }
+    if i % SIDE > 0 {
+        list.push(mut out, i - 1)
+    }
+    if i % SIDE < SIDE - 1 {
+        list.push(mut out, i + 1)
+    }
+    out
+}
+
+fn topology() -> String {
+    let mut out = "{\"type\":\"topology\",\"topology\":{"
+    for i in 0 .. NODES {
+        if i > 0 {
+            string.push(mut out, ",")
+        }
+        string.push(mut out, "\"n\(i)\":[")
+        let near = grid(i)
+        for j in 0 .. list.len(near) {
+            if j > 0 {
+                string.push(mut out, ",")
+            }
+            string.push(mut out, "\"n\(near[j])\"")
+        }
+        string.push(mut out, "]")
+    }
+    string.push(mut out, "}}")
+    out
+}
+
+fn lane(seed: u64, which: u64) -> Lane {
+    let config = maelstrom_sim.cluster.Config(
+        seed,
+        nodes: NODES,
+        latency_ms: 80,
+        jitter_ms: 40,
+        loss_percent: 0,
+        episodes: [],
+    )
+    let mut c: Cluster = maelstrom_sim.cluster.new(
+        take config,
+        glomers.broadcast.program(),
+        fn(_) {
+            glomers.broadcast.new(strategy(which))
+        },
+    )
+    let body = topology()
+    for i in 0 .. NODES {
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, Ask(0, i, clone(body)))
+    }
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(0))
+    Lane(cluster: take c, took_ms: None)
+}
+
+fn lanes(seed: u64) -> List[Lane] {
+    let mut out: List[Lane] = list.new()
+    list.push(mut out, lane(seed, 0))
+    list.push(mut out, lane(seed, 1))
+    out
+}
+
+pub fn new(seed: u64) -> Lab {
+    Lab(seed, now_ms: 0, acts: list.new(), done: 0, lanes: lanes(seed))
+}
+
+/// How many values clients have sent so far.
+pub fn sent(lab: Lab) -> u64 {
+    let mut n = 0u64
+    for i in 0 .. lab.done {
+        if let Ask(_, _, _) = lab.acts[i].what {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn known(l: Lane, node: u64) -> u64 {
+    list.len(maelstrom_sim.cluster.state(l.cluster, node).values)
+}
+
+/// How many nodes know all `values`.
+pub fn reached(l: Lane, values: u64) -> u64 {
+    let mut n = 0u64
+    for i in 0 .. NODES {
+        if known(l, i) == values {
+            n += 1
+        }
+    }
+    n
+}
+
+pub fn retries(l: Lane) -> u64 {
+    let mut n = 0u64
+    for i in 0 .. NODES {
+        n += maelstrom_sim.cluster.state(l.cluster, i).retries
+    }
+    n
+}
+
+fn last_send_ms(lab: Lab) -> u64 {
+    let mut at = 0u64
+    for i in 0 .. lab.done {
+        if let Ask(_, _, _) = lab.acts[i].what {
+            at = lab.acts[i].at_ms
+        }
+    }
+    at
+}
+
+fn run(mut l: Lane, to_ms: u64, values: u64, since_ms: u64) {
+    loop {
+        match maelstrom_sim.cluster.next_event_ms(mut l.cluster) {
+            Some(
+                at,
+            ) if at
+                <= to_ms => maelstrom_sim.cluster.apply(
+                glomers.broadcast.program(),
+                mut l.cluster,
+                Step,
+            ),
+            _ => break,
+        }
+        if option.is_none(l.took_ms) && values > 0 && reached(l, values) == NODES {
+            l.took_ms = Some(maelstrom_sim.cluster.now_ms(l.cluster) - since_ms)
+        }
+    }
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut l.cluster, RunTo(to_ms))
+}
+
+fn run_all(mut lab: Lab, to_ms: u64) {
+    let values = sent(lab)
+    let since = last_send_ms(lab)
+    for i in 0 .. list.len(lab.lanes) {
+        run(mut lab.lanes[i], to_ms, values, since)
+    }
+    lab.now_ms = to_ms
+}
+
+fn apply_next(mut lab: Lab) {
+    let a = clone(lab.acts[lab.done])
+    lab.done += 1
+    for i in 0 .. list.len(lab.lanes) {
+        if option.unwrap_or(a.lane, i) != i {
+            continue
+        }
+        if let Ask(_, _, _) = a.what {
+            lab.lanes[i].took_ms = None
+        }
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut lab.lanes[i].cluster, a.what)
+    }
+}
+
+/// Plays on to `to_ms`, repeating recorded acts as their time comes.
+pub fn advance(mut lab: Lab, to_ms: u64) {
+    let to = order.min(to_ms, END_MS)
+    while lab.done < list.len(lab.acts) && lab.acts[lab.done].at_ms <= to {
+        let at = lab.acts[lab.done].at_ms
+        run_all(mut lab, at)
+        apply_next(mut lab)
+    }
+    run_all(mut lab, order.max(to, lab.now_ms))
+}
+
+/// Restores the state at `to_ms`. Later acts stay on the timeline.
+pub fn rewind(mut lab: Lab, to_ms: u64) {
+    lab.lanes = lanes(lab.seed)
+    lab.now_ms = 0
+    lab.done = 0
+    advance(mut lab, to_ms)
+}
+
+pub fn seek(mut lab: Lab, to_ms: u64) {
+    if to_ms < lab.now_ms {
+        rewind(mut lab, to_ms)
+    } else {
+        advance(mut lab, to_ms)
+    }
+}
+
+/// Does something now. What was recorded after this instant no longer happens.
+pub fn act(mut lab: Lab, lane: Option[u64], take what: maelstrom_sim.cluster.Input) {
+    list.truncate(mut lab.acts, lab.done)
+    list.push(mut lab.acts, Act(at_ms: lab.now_ms, lane, what: take what))
+    apply_next(mut lab)
+    let now = lab.now_ms
+    run_all(mut lab, now)
+}
+
+/// Sends the next value to `node` of both clusters.
+pub fn send(mut lab: Lab, node: u64) {
+    let value = sent(lab) + 1
+    act(mut lab, None, Ask(1, node, "{\"type\":\"broadcast\",\"message\":\(value)}"))
+}
+
+/// Moves to the next instant at which either cluster does something.
+pub fn step(mut lab: Lab) {
+    let mut at = END_MS
+    for i in 0 .. list.len(lab.lanes) {
+        if let Some(ms) = maelstrom_sim.cluster.next_event_ms(mut lab.lanes[i].cluster) {
+            at = order.min(at, ms)
+        }
+    }
+    if lab.done < list.len(lab.acts) {
+        at = order.min(at, lab.acts[lab.done].at_ms)
+    }
+    advance(mut lab, at)
+}
+
+/// The message between nodes that arrives next.
+pub fn soonest(l: Lane) -> Option[u64] {
+    let mut best: Option[(u64, u64)] = None
+    for (id, p) in maelstrom_sim.cluster.flight(l.cluster) {
+        if !string.starts_with(p.from, "n") || !string.starts_with(p.to, "n") {
+            continue
+        }
+        match best {
+            Some((due, old)) if (due, old) <= (p.due_ms, id) => (),
+            _ => {
+                best = Some((p.due_ms, id))
+            },
+        }
+    }
+    match best {
+        Some((_, id)) => Some(id),
+        None => None,
+    }
+}
+
+/// `n12` as 12.
+pub fn index(name: String) -> u64 {
+    let digits = string.slice(name, 1, string.byte_len(name))
+    let parsed: Result[u64, ParseError] = int.parse(digits)
+    result.unwrap_or(parsed, 0)
+}
+
+fn play(mut lab: Lab, chunk_ms: u64, to_ms: u64) {
+    while lab.now_ms < to_ms {
+        let at = order.min(lab.now_ms + chunk_ms, to_ms)
+        advance(mut lab, at)
+    }
+}
+
+/// Values, a cut, a dropped message and a delayed one, played in chunks.
+fn story(chunk_ms: u64) -> Lab {
+    let mut lab = new(11)
+    play(mut lab, chunk_ms, 300)
+    send(mut lab, 3)
+    play(mut lab, chunk_ms, 340)
+    let first = option.unwrap(soonest(lab.lanes[0]))
+    act(mut lab, Some(0), Drop(first))
+    let mut side: List[bool] = list.new()
+    for i in 0 .. NODES {
+        list.push(mut side, i % SIDE < 2)
+    }
+    act(mut lab, None, Cut(take side))
+    send(mut lab, 20)
+    play(mut lab, chunk_ms, 700)
+    let late = option.unwrap(soonest(lab.lanes[1]))
+    act(mut lab, Some(1), Delay(late, 700))
+    play(mut lab, chunk_ms, 2500)
+    act(mut lab, None, Heal)
+    play(mut lab, chunk_ms, 9000)
+    lab
+}
+
+fn same(a: Lab, b: Lab) -> bool {
+    for i in 0u64 .. 2 {
+        let x = a.lanes[i].cluster
+        let y = b.lanes[i].cluster
+        if maelstrom_sim.cluster.history(x) != maelstrom_sim.cluster.history(y)
+            || a.lanes[i].took_ms != b.lanes[i].took_ms {
+            return false
+        }
+        for n in 0 .. NODES {
+            if maelstrom_sim.cluster.state(x, n).values
+                != maelstrom_sim.cluster.state(y, n).values {
+                return false
+            }
+        }
+    }
+    a.now_ms == b.now_ms && a.done == b.done
+}
+
+/// What a frame happens to cover must not change the run, and going back must
+/// give the state that was there.
+@test
+fn rewinding_restores_the_state_whatever_the_frame_rate() -> Result[(), ()] {
+    let smooth = story(16)
+    let mut rough = story(250)
+    assert(same(smooth, rough))
+    assert(reached(smooth.lanes[0], 2) == NODES && reached(smooth.lanes[1], 2) == NODES)
+
+    seek(mut rough, 1200)
+    assert(rough.done == 5)
+    assert(reached(rough.lanes[0], 2) < NODES)
+    seek(mut rough, 9000)
+    assert(same(smooth, rough))
+    Ok(())
+}

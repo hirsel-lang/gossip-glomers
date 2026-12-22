@@ -51,12 +51,12 @@ type Harness {
 
 fn harness() -> Harness {
     let program = maelstrom.node.Program(codec: maelstrom.node.Codec(encode, decode), on)
-    Harness(program, node: maelstrom.node.new(program.codec))
+    Harness(program, node: maelstrom.node.new())
 }
 
 fn sent(mut h: Harness) -> List[String] {
     let mut out: List[String] = list.new()
-    for take m in maelstrom.node.take_outbox(mut h.node) {
+    for take m in maelstrom.node.take_outbox(h.program.codec, mut h.node) {
         let Outgoing(line: take line, ..) = m
         list.push(mut out, take line)
     }

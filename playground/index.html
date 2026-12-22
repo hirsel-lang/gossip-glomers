@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gossip, two ways</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; }
+    html, body { height: 100%; }
+    body {
+      display: flex;
+      flex-direction: column;
+      background: #f7f6f2;
+      color: #1f2328;
+      font: 14px/1.5 "Liberation Sans", Arial, sans-serif;
+    }
+    #stage { position: relative; flex: 1; min-height: 0; }
+    #canvas { display: block; width: 100%; height: 100%; touch-action: none; outline: none; }
+    #a11y-root { position: absolute; inset: 0; pointer-events: none; overflow: hidden; opacity: 0; }
+    #status { position: absolute; left: 16px; top: 16px; white-space: pre-wrap; }
+    #status:empty { display: none; }
+    footer { padding: 8px 16px 10px; border-top: 1px solid #d5d3cb; font-size: 12px; color: #555e66; }
+    a { color: #1d4fb8; }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="canvas" tabindex="0" role="application" aria-label="Two 25-node clusters"></canvas>
+    <div id="a11y-root"></div>
+    <div id="status">Loading</div>
+  </div>
+  <footer>
+    This is a simulation running in your browser, not a Maelstrom run.
+    The challenges are <a href="https://fly.io/dist-sys/">Gossip Glomers</a> by
+    <a href="https://fly.io/">Fly.io</a>, written by
+    <a href="https://aphyr.com/">Kyle Kingsbury</a> and
+    <a href="https://github.com/benbjohnson">Ben Johnson</a>. They run on
+    <a href="https://github.com/jepsen-io/maelstrom">Maelstrom</a>, built on
+    <a href="https://jepsen.io/">Jepsen</a>.
+  </footer>
+  <script type="module">
+    import * as sdk from './sdk/index.js';
+    import { mountHirselApp } from './web/host.js';
+
+    const status = document.getElementById('status');
+    mountHirselApp({
+      canvas: document.getElementById('canvas'),
+      a11yRoot: document.getElementById('a11y-root'),
+      imeInput: null,
+      sdkModule: sdk,
+      wasmUrl: './sdk/compute.wasm',
+      shaderBaseUrl: './web/shaders',
+      fonts: ['./fonts/text.ttf', './fonts/bold.ttf'],
+      onStatus(text) { status.textContent = text; },
+    }).then(() => {
+      status.textContent = '';
+    }).catch((error) => {
+      console.error(error);
+      status.textContent = `Could not start: ${error?.message ?? error}`;
+    });
+  </script>
+</body>
+</html>

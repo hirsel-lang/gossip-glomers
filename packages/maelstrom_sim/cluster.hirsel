@@ -1,3 +1,12 @@
+/// A partition from `starts_ms` until `ends_ms`. Node `i` is on side `side[i]`.
+/// With `open`, messages sent from that side still cross.
+pub type Episode: send {
+    starts_ms: u64,
+    ends_ms: u64,
+    side: List[bool],
+    open: Option[bool]
+}
+
 /// What a run depends on besides its inputs.
 pub type Config: send {
     seed: u64,
@@ -9,11 +18,11 @@ pub type Config: send {
     /// Chance that a message between servers is lost.
     loss_percent: u64,
     /// Partitions that come and go by themselves.
-    schedule: Option[std.sim.partition.Schedule]
+    episodes: List[Episode]
 }
 
 /// Everything that can be done to a cluster. A configuration and a list of
-/// inputs determine a run.
+/// inputs determine a run. `Ask` holds a client, a node and a body without a message ID.
 pub type Input: key + send + codec =
     Ask(u64, u64, String)
     | Cut(List[bool])
@@ -66,12 +75,11 @@ type Member[S, B, C] {
 
 pub opaque type Cluster[S, B, C] {
     config: Config,
-    program: maelstrom.node.Program[S, B, C],
     members: List[Member[S, B, C]],
     names: List[String],
     sequential: services.Service,
     linearizable: services.Service,
-    plan: std.sim.world.Plan,
+    draws: std.rand.Pcg,
     now_ms: u64,
     next_packet: u64,
     flight: Map[u64, Packet],
@@ -106,18 +114,17 @@ pub fn new[S, B, C](
     let mut members: List[Member[S, B, C]] = list.new()
     let mut names: List[String] = list.new()
     for i in 0 .. config.nodes {
-        list.push(mut members, Member(node: maelstrom.node.new(program.codec), state: state(i)))
+        list.push(mut members, Member(node: maelstrom.node.new(), state: state(i)))
         list.push(mut names, "n\(i)")
     }
-    let plan = std.sim.world.plan(config.seed)
+    let draws = std.rand.new(config.seed, 0)
     let mut c = Cluster(
         config: take config,
-        program,
         members: take members,
         names: take names,
         sequential: services.new(Sequential),
         linearizable: services.new(Linearizable),
-        plan: take plan,
+        draws: take draws,
         now_ms: 0,
         next_packet: 0,
         flight: map.new(),
@@ -141,8 +148,8 @@ pub fn new[S, B, C](
         std.json.end_object(mut b)
         let body = std.json.finish_builder(take b)
         let line = "{\"src\":\"c0\",\"dest\":\"n\(i)\",\"body\":\(body)}"
-        give(c.program, mut c.members[i], 0, line)
-        collect(mut c, i)
+        give(program, mut c.members[i], 0, line)
+        collect(program, mut c, i)
     }
     c
 }
@@ -221,7 +228,7 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
         c.server_messages += 1
         delay = c.config.latency_ms
         if c.config.jitter_ms > 0 {
-            delay += std.sim.world.pick(mut c.plan, c.config.jitter_ms + 1)
+            delay += std.rand.below(mut c.draws, c.config.jitter_ms + 1)
         }
         let chosen = list.position(
             c.losing,
@@ -234,8 +241,7 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
             note(mut c, Lost(id, Dropped))
             return
         }
-        if c.config.loss_percent > 0
-            && std.sim.world.pick(mut c.plan, 100) < c.config.loss_percent {
+        if c.config.loss_percent > 0 && std.rand.below(mut c.draws, 100) < c.config.loss_percent {
             note(mut c, Lost(id, Unlucky))
             return
         }
@@ -249,9 +255,9 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
     )
 }
 
-fn collect[S, B, C](mut c: Cluster[S, B, C], i: u64) {
+fn collect[S, B, C](p: maelstrom.node.Program[S, B, C], mut c: Cluster[S, B, C], i: u64) {
     let from = clone(c.names[i])
-    let sent = maelstrom.node.take_outbox(mut c.members[i].node)
+    let sent = maelstrom.node.take_outbox(p.codec, mut c.members[i].node)
     for take m in take sent {
         let Outgoing(to: take to, line: take line) = m
         transmit(mut c, from, to, take line)
@@ -270,10 +276,12 @@ fn divided[S, B, C](c: Cluster[S, B, C], from: String, to: String) -> bool noall
             return true
         }
     }
-    match c.config.schedule {
-        Some(s) => std.sim.partition.blocked(s, a, b, c.now_ms * 1000000),
-        None => false,
+    for e in c.config.episodes {
+        if c.now_ms >= e.starts_ms && c.now_ms < e.ends_ms && e.side[a] != e.side[b] {
+            return e.open != Some(e.side[a])
+        }
     }
+    false
 }
 
 fn body_of(line: String) -> Result[(String, Option[u64]), maelstrom.node.Problem] {
@@ -287,7 +295,7 @@ fn body_of(line: String) -> Result[(String, Option[u64]), maelstrom.node.Problem
 
 fn serve(
     mut s: services.Service,
-    mut plan: std.sim.world.Plan,
+    mut draws: std.rand.Pcg,
     p: Packet,
 ) -> Result[String, maelstrom.node.Problem] {
     region r {
@@ -296,7 +304,7 @@ fn serve(
         let id = std.json.opt_u64_field(body, "msg_id") ?=> Field
         let mut b = std.json.builder()
         std.json.begin_object(mut b)
-        match services.apply(mut s, mut plan, p.from, services.decode(body)?) {
+        match services.apply(mut s, mut draws, p.from, services.decode(body)?) {
             Ok(Value(value)) => {
                 std.json.builder_field_str(mut b, "type", "read_ok")
                 result.unwrap(std.json.builder_field_raw(mut b, "value", value))
@@ -318,20 +326,24 @@ fn serve(
     }
 }
 
-fn arrive[S, B, C](mut c: Cluster[S, B, C], take p: Packet) {
+fn arrive[S, B, C](
+    program: maelstrom.node.Program[S, B, C],
+    mut c: Cluster[S, B, C],
+    take p: Packet,
+) {
     if divided(c, p.from, p.to) {
         note(mut c, Lost(p.id, Partitioned))
         return
     }
     note(mut c, Arrived(p.id))
     if let Some(i) = node_index(c, p.to) {
-        give(c.program, mut c.members[i], c.now_ms, p.line)
-        collect(mut c, i)
+        give(program, mut c.members[i], c.now_ms, p.line)
+        collect(program, mut c, i)
     } else if p.to == maelstrom.kv.SEQUENTIAL {
-        let line = result.unwrap(serve(mut c.sequential, mut c.plan, p))
+        let line = result.unwrap(serve(mut c.sequential, mut c.draws, p))
         transmit(mut c, p.to, p.from, take line)
     } else if p.to == maelstrom.kv.LINEARIZABLE {
-        let line = result.unwrap(serve(mut c.linearizable, mut c.plan, p))
+        let line = result.unwrap(serve(mut c.linearizable, mut c.draws, p))
         transmit(mut c, p.to, p.from, take line)
     } else if let Ok((take body, Some(id))) = body_of(p.line) {
         // Client message IDs are operation indices plus one.
@@ -369,7 +381,7 @@ fn next_packet_ms[S, B, C](mut c: Cluster[S, B, C]) -> Option[u64] {
 
 /// Handles the next delivery or timer and moves the clock to it. Messages win
 /// ties, then lower message IDs, then lower nodes.
-fn step[S, B, C](mut c: Cluster[S, B, C]) -> bool {
+fn step[S, B, C](p: maelstrom.node.Program[S, B, C], mut c: Cluster[S, B, C]) -> bool {
     let Some(at) = next_event_ms(mut c) else {
         return false
     }
@@ -378,16 +390,16 @@ fn step[S, B, C](mut c: Cluster[S, B, C]) -> bool {
         let Some((_, id)) = heap.pop(mut c.due) else {
             return false
         }
-        if let Some(take p) = map.remove(mut c.flight, id) {
-            arrive(mut c, take p)
+        if let Some(take packet) = map.remove(mut c.flight, id) {
+            arrive(p, mut c, take packet)
         }
         return true
     }
     for i in 0 .. list.len(c.members) {
         if maelstrom.node.next_wake(mut c.members[i].node) == Some(at) {
             note(mut c, Woken(i))
-            wake(c.program, mut c.members[i], c.now_ms)
-            collect(mut c, i)
+            wake(p, mut c.members[i], c.now_ms)
+            collect(p, mut c, i)
             return true
         }
     }
@@ -395,11 +407,13 @@ fn step[S, B, C](mut c: Cluster[S, B, C]) -> bool {
 }
 
 /// Applies one input.
-pub fn apply[S, B, C](mut c: Cluster[S, B, C], input: Input) {
+pub fn apply[S, B, C](
+    program: maelstrom.node.Program[S, B, C],
+    mut c: Cluster[S, B, C],
+    input: Input,
+) {
     match input {
-        Ask(client, node, body) => {
-            let _ = ask(mut c, client, node, body)
-        },
+        Ask(client, node, body) => ask(mut c, client, node, body),
         Cut(side) => {
             c.cut = Some(clone(side))
             note(mut c, Divided(clone(side)))
@@ -426,23 +440,21 @@ pub fn apply[S, B, C](mut c: Cluster[S, B, C], input: Input) {
             }
         },
         Step => {
-            let _ = step(mut c)
+            let _ = step(program, mut c)
         },
         RunTo(ms) => {
             while let Some(at) = next_event_ms(mut c) {
                 if at > ms {
                     break
                 }
-                let _ = step(mut c)
+                let _ = step(program, mut c)
             }
             c.now_ms = order.max(c.now_ms, ms)
         },
     }
 }
 
-/// Sends a client request. `body` is a JSON object without a message ID.
-/// Returns the operation's index in `operations`.
-pub fn ask[S, B, C](mut c: Cluster[S, B, C], client: u64, node: u64, body: String) -> u64 {
+fn ask[S, B, C](mut c: Cluster[S, B, C], client: u64, node: u64, body: String) {
     let index = list.len(c.operations)
     list.push(
         mut c.operations,
@@ -453,17 +465,4 @@ pub fn ask[S, B, C](mut c: Cluster[S, B, C], client: u64, node: u64, body: Strin
     let from = "c\(client + 1)"
     let line = "{\"src\":\"\(from)\",\"dest\":\"\(to)\",\"body\":\(open),\"msg_id\":\(index + 1)}}"
     transmit(mut c, from, to, take line)
-    index
-}
-
-/// Runs until nothing is in flight and no timer is set, or until `limit_ms`.
-/// Returns whether the cluster came to rest.
-pub fn settle[S, B, C](mut c: Cluster[S, B, C], limit_ms: u64) -> bool {
-    while let Some(at) = next_event_ms(mut c) {
-        if at > limit_ms {
-            return false
-        }
-        let _ = step(mut c)
-    }
-    true
 }

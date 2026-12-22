@@ -1,0 +1,979 @@
+// The page around `board`: pictures of the two clusters, and the controls that act on them.
+
+type Msg: plain =
+    Send(u32)
+    | Pick(u32, u32)
+    | DropIt(u32)
+    | DelayIt(u32)
+    | Play
+    | StepOn
+    | StepBack
+    | Slower
+    | Split
+    | Isolate
+    | Heal
+    | Again
+    | Reseed
+
+type El = ui_core.vnode.Element[Msg]
+
+pub type App {
+    host: ui_host_web.protocol.WebHostState,
+    sess: ui_core.app.AppSession[Msg],
+    font: u32,
+    bold: u32,
+    lab: board.Lab,
+    playing: bool,
+    /// Simulated time passes at one part in `slow` of wall time.
+    slow: u64,
+    /// Wall time not yet turned into simulated time, in milliseconds.
+    owing: f64,
+    wall_ms: Option[f64],
+    picked: Option[(u64, u64)],
+    dirty: bool
+}
+
+const PAPER: u32 = 0xF7F6F2
+
+const CARD: u32 = 0xFFFFFF
+
+const INK: u32 = 0x1F2328
+
+const QUIET: u32 = 0x667078
+
+const LINE: u32 = 0xD5D3CB
+
+const FULL: u32 = 0x0F7B6C
+
+const PART: u32 = 0xF2D08C
+
+const VALUE: u32 = 0x2B63D9
+
+const REPLY: u32 = 0x9AA3AB
+
+const CUT: u32 = 0xD14343
+
+const SCRUB: String = "scrub"
+
+fn hex(c: u32) -> ui_core.geom.Color {
+    ui_core.geom.hex(c)
+}
+
+fn real(n: u64) -> f32 {
+    float.from_int(n)
+}
+
+fn begin(seed: u64) -> board.Lab {
+    let mut lab = board.new(seed)
+    board.send(mut lab, 12)
+    lab
+}
+
+pub fn open(width: f32, height: f32, scale: f32) -> App {
+    let host = ui_host_web.protocol.host_new(width, height, scale, "Gossip, two ways")
+    let sess: ui_core.app.AppSession[
+        Msg,
+    ] = ui_core.app.session_new(host.width, host.height, host.scale)
+    App(
+        host: take host,
+        sess: take sess,
+        font: 0,
+        bold: 0,
+        lab: begin(1),
+        playing: true,
+        slow: 4,
+        owing: 0.0,
+        wall_ms: None,
+        picked: None,
+        dirty: true,
+    )
+}
+
+pub fn stage_font_chunk(mut app: App, chunk: Bytes) -> u64 {
+    ui_host_web.protocol.stage_font_chunk(mut app.host, chunk)
+}
+
+/// Slot 0 is the text face, slot 1 its bold.
+pub fn commit_font(mut app: App, slot: u32) -> u32 {
+    let raw = ui_host_web.protocol.take_staged_font(mut app.host)
+    let id = result.unwrap_or(ui_text.text.register_ttf(mut app.sess.root.fonts, take raw), 0u32)
+    if id != 0 {
+        if slot == 0 {
+            app.font = id
+        } else {
+            app.bold = id
+        }
+    }
+    app.dirty = true
+    id
+}
+
+/// The message a lane's Drop and Delay buttons act on.
+fn target(app: App, lane: u64) -> Option[u64] {
+    if let Some((l, id)) = app.picked {
+        if l == lane
+            && map.contains(maelstrom_sim.cluster.flight(app.lab.lanes[lane].cluster), id) {
+            return Some(id)
+        }
+    }
+    board.soonest(app.lab.lanes[lane])
+}
+
+fn sides(isolate: bool) -> List[bool] {
+    let mut out: List[bool] = list.new()
+    for i in 0 .. board.NODES {
+        list.push(
+            mut out,
+            if isolate {
+                i == 0
+            } else {
+                i % board.SIDE < 2
+            },
+        )
+    }
+    out
+}
+
+fn handle(mut app: App, msg: Msg) {
+    match msg {
+        Send(node) => board.send(mut app.lab, int.widen(node)),
+        Pick(lane, id) => {
+            app.picked = Some((int.widen(lane), int.widen(id)))
+            app.playing = false
+        },
+        DropIt(lane) => {
+            let l: u64 = int.widen(lane)
+            if let Some(id) = target(app, l) {
+                board.act(mut app.lab, Some(l), Drop(id))
+            }
+        },
+        DelayIt(lane) => {
+            let l: u64 = int.widen(lane)
+            if let Some(id) = target(app, l) {
+                board.act(mut app.lab, Some(l), Delay(id, 1000))
+            }
+        },
+        Play => {
+            if app.lab.now_ms >= board.END_MS {
+                board.rewind(mut app.lab, 0)
+            }
+            app.playing = !app.playing
+        },
+        StepOn => {
+            app.playing = false
+            board.step(mut app.lab)
+        },
+        StepBack => {
+            app.playing = false
+            let to = int.saturating_sub(app.lab.now_ms, 50)
+            board.seek(mut app.lab, to)
+        },
+        Slower => {
+            app.slow = match app.slow {
+                1 => 4,
+                4 => 20,
+                _ => 1,
+            }
+        },
+        Split => board.act(mut app.lab, None, Cut(sides(false))),
+        Isolate => board.act(mut app.lab, None, Cut(sides(true))),
+        Heal => board.act(mut app.lab, None, Heal),
+        Again => {
+            board.rewind(mut app.lab, 0)
+            app.playing = true
+        },
+        Reseed => {
+            app.lab = begin(app.lab.seed + 1)
+            app.picked = None
+            app.playing = true
+        },
+    }
+}
+
+pub fn step(
+    mut app: App,
+    take events: List[ui_host_web.protocol.WebEvent],
+    now_ms: f64,
+) -> ui_host_web.protocol.WebFrame {
+    for take ev in take events {
+        if let EvResize(..) = ev {
+            app.dirty = true
+        }
+        let _ = ui_host_web.protocol.dispatch_event(mut app.host, mut app.sess.root, take ev)
+    }
+    let _ = ui_core.app.take_meter_dirty(mut app.sess)
+    for take s in take ui_core.root.drain_signals(mut app.sess.root) {
+        match take s {
+            SigAction(msg) => {
+                handle(mut app, msg)
+                app.dirty = true
+            },
+            SigPointerDrag(d) => {
+                let at: Result[
+                    u64,
+                    FloatError,
+                ] = float.to_int(float.round(d.rel_x * real(board.END_MS)))
+                app.playing = false
+                board.seek(mut app.lab, result.unwrap_or(at, 0))
+                app.dirty = true
+            },
+            SigKeyAction(id) => {
+                if ui_core.app.handle_builtin_key_action(mut app.sess, id) {
+                    app.dirty = true
+                }
+            },
+            SigKey(codepoint: _, key_code: key, mods: _) => {
+                if key == ui_core.root.KEY_SPACE {
+                    handle(mut app, Play)
+                } else if key == ui_core.root.KEY_RIGHT {
+                    handle(mut app, StepOn)
+                } else if key == ui_core.root.KEY_LEFT {
+                    handle(mut app, StepBack)
+                }
+                app.dirty = true
+            },
+            take other => ui_host_web.protocol.handle_host_signal(mut app.host, take other),
+        }
+    }
+
+    // A hidden page gets no frames. It carries on from where it was.
+    let passed = std.float.min(
+        std.float.max(now_ms - option.unwrap_or(app.wall_ms, now_ms), 0.0),
+        100.0,
+    )
+    app.wall_ms = Some(now_ms)
+    if app.playing {
+        let slow: f64 = float.from_int(app.slow)
+        app.owing += passed / slow
+        let whole: Result[u64, FloatError] = float.to_int(float.floor(app.owing))
+        let ms = result.unwrap_or(whole, 0)
+        if ms > 0 {
+            let gone: f64 = float.from_int(ms)
+            app.owing -= gone
+            let to = app.lab.now_ms + ms
+            board.advance(mut app.lab, to)
+            app.dirty = true
+        }
+        if app.lab.now_ms >= board.END_MS {
+            app.playing = false
+        }
+    }
+
+    if app.dirty {
+        app.dirty = false
+        let v = page(app)
+        let font = app.font
+        ui_core.app.set_view(mut app.sess, font, take v)
+    }
+    let mut frame = ui_host_web.protocol.build_frame(
+        mut app.host,
+        mut app.sess.root,
+        hex(PAPER),
+        app.playing,
+    )
+    for take s in take ui_core.root.drain_signals(mut app.sess.root) {
+        ui_host_web.protocol.handle_host_signal(mut app.host, take s)
+    }
+    frame.cursor = app.host.cursor
+    frame.title = clone(app.host.title)
+    frame
+}
+
+fn lesser(a: f32, b: f32) -> f32 {
+    if a < b {
+        a
+    } else {
+        b
+    }
+}
+
+fn greater(a: f32, b: f32) -> f32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+fn words(take s: String, size: f32, color: u32) -> El {
+    ui_core.vnode.text_v(take s, [FontSize(size), TextColor(hex(color))])
+}
+
+fn tagged(app: App, name: String, take s: String, size: f32) -> El {
+    ui_core.vnode.text_keyed(
+        ui_core.vnode.key_str(name),
+        take s,
+        [FontSize(size), TextColor(hex(INK)), FontId(app.bold)],
+    )
+}
+
+fn control(name: String, msg: Msg, on: bool) -> El {
+    ui_core.vnode.button(
+        ui_core.vnode.key_str(name),
+        string.from(name),
+        [
+            FontSize(14.0),
+            TextColor(hex(
+                if on {
+                    CARD
+                } else {
+                    INK
+                },
+            )),
+            Bg(hex(
+                if on {
+                    INK
+                } else {
+                    CARD
+                },
+            )),
+            Border(
+                width: 1.0,
+                color: hex(
+                    if on {
+                        INK
+                    } else {
+                        LINE
+                    },
+                ),
+            ),
+            Radius(6.0),
+            PadXY(x: 12.0, y: 8.0),
+            Shrink(0.0),
+        ],
+        [Border(width: 1.0, color: hex(INK))],
+        msg,
+    )
+}
+
+/// `ms` as seconds with two places.
+fn seconds(ms: u64) -> String {
+    let part = ms % 1000 / 10
+    let zero = if part < 10 {
+        "0"
+    } else {
+        ""
+    }
+    "\(ms / 1000).\(zero)\(part) s"
+}
+
+// Cosine of `k` twenty-fourths of a turn.
+fn cosine(k: u64) -> f32 {
+    let q = k % 24
+    let half = if q > 12 {
+        24 - q
+    } else {
+        q
+    }
+    let near = if half > 6 {
+        12 - half
+    } else {
+        half
+    }
+    let c: f32 = match near {
+        0 => 1.0,
+        1 => 0.9659258,
+        2 => 0.8660254,
+        3 => 0.7071068,
+        4 => 0.5,
+        5 => 0.2588190,
+        _ => 0.0,
+    }
+    if half > 6 {
+        -c
+    } else {
+        c
+    }
+}
+
+/// Where a node sits in a square of side 1: a grid, or a ring around `n0`.
+fn place(lane: u64, node: u64) -> (f32, f32) {
+    if lane == 0 {
+        (0.1 + 0.2 * real(node % board.SIDE), 0.1 + 0.2 * real(node / board.SIDE))
+    } else if node == 0 {
+        (0.5, 0.5)
+    } else {
+        (0.5 + 0.44 * cosine(node + 17), 0.5 + 0.44 * cosine(node + 11))
+    }
+}
+
+fn at(key: u64, x: f32, y: f32, take child: El) -> El {
+    ui_core.vnode.overlay(
+        key,
+        ui_core.vnode.spec_inline(AnchorTopLeft, AnchorTopLeft, x, y),
+        [],
+        take child,
+    )
+}
+
+fn edge(lane: u64, a: u64, b: u64, side: f32, cut: bool) -> El {
+    let (ax, ay) = place(lane, a)
+    let (bx, by) = place(lane, b)
+    let (x0, y0, x1, y1) = if ax <= bx {
+        (ax * side, ay * side, bx * side, by * side)
+    } else {
+        (bx * side, by * side, ax * side, ay * side)
+    }
+    let top = lesser(y0, y1)
+    let color = hex(
+        if cut {
+            CUT
+        } else {
+            LINE
+        },
+    )
+    let key = ui_core.vnode.key_indexed("edge\(lane)", a * board.NODES + b)
+    if x1 - x0 < 1.0 {
+        return at(
+            key,
+            x0 - 1.0,
+            top,
+            ui_core.vnode.box_v(
+                [W(2.0), H(greater(y0, y1) - top), Bg(color), NoPointer, SemHidden],
+                [],
+            ),
+        )
+    }
+    at(
+        key,
+        x0,
+        top,
+        ui_core.vnode.box_v(
+            [
+                W(x1 - x0),
+                H(greater(greater(y0, y1) - top, 1.0)),
+                Stroke(y0: y0 - top, y1: y1 - top, width: 2.0, color),
+                NoPointer,
+                SemHidden,
+            ],
+            [],
+        ),
+    )
+}
+
+fn node_view(app: App, lane: u64, i: u64, side: f32, sent: u64) -> El {
+    let l = app.lab.lanes[lane]
+    let known = board.known(l, i)
+    let waiting = maelstrom_sim.cluster.outstanding(l.cluster, i)
+    let size = greater(side * 0.085, 26.0)
+    let (x, y) = place(lane, i)
+    let full = known == sent && sent > 0
+    let fill = if full {
+        FULL
+    } else if known > 0 {
+        PART
+    } else {
+        CARD
+    }
+    let mut kids: List[El] = list.new()
+    list.push(
+        mut kids,
+        ui_core.vnode.text_v(
+            "\(known)",
+            [
+                FontSize(size * 0.45),
+                FontId(app.bold),
+                TextColor(hex(
+                    if full {
+                        CARD
+                    } else {
+                        INK
+                    },
+                )),
+                NoPointer,
+            ],
+        ),
+    )
+    if waiting > 0 {
+        list.push(
+            mut kids,
+            ui_core.vnode.overlay(
+                ui_core.vnode.key_indexed("wait\(lane)", i),
+                ui_core.vnode.spec_inline(AnchorTopRight, AnchorCenter, -2.0, 2.0),
+                [],
+                ui_core.vnode.box_v(
+                    [Bg(hex(VALUE)), Radius(7.0), PadXY(x: 4.0, y: 1.0), NoPointer],
+                    [words("\(waiting)", 10.0, CARD)],
+                ),
+            ),
+        )
+    }
+    at(
+        ui_core.vnode.key_indexed("spot\(lane)", i),
+        x * side - size / 2.0,
+        y * side - size / 2.0,
+        ui_core.vnode.named(
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("node\(lane)", i),
+                [
+                    W(size),
+                    H(size),
+                    Radius(size / 2.0),
+                    Bg(hex(fill)),
+                    Border(
+                        width: 1.5,
+                        color: hex(
+                            if known > 0 {
+                                FULL
+                            } else {
+                                REPLY
+                            },
+                        ),
+                    ),
+                    AlignItems(AlignCenter),
+                    JustifyContent(JustifyCenter),
+                    Cursor(CursorPointer),
+                ],
+                [Border(width: 2.5, color: hex(INK))],
+                Send(int.truncate(i)),
+                take kids,
+            ), "Send a value to n\(i), which knows \(known) of \(sent) and waits for \(waiting) replies",
+        ),
+    )
+}
+
+fn packet_view(app: App, lane: u64, id: u64, p: maelstrom_sim.cluster.Packet, side: f32) -> El {
+    let (ax, ay) = place(lane, board.index(p.from))
+    let (bx, by) = place(lane, board.index(p.to))
+    let span = real(order.max(p.due_ms - p.sent_ms, 1))
+    let done = lesser(real(app.lab.now_ms - p.sent_ms) / span, 1.0)
+    let reply = string.contains(p.line, "gossip_ok")
+    let size: f32 = if reply {
+        7.0
+    } else {
+        11.0
+    }
+    let chosen = app.picked == Some((lane, id))
+    at(
+        ui_core.vnode.key_indexed("packet\(lane)", id),
+        (ax + (bx - ax) * done) * side - size / 2.0,
+        (ay + (by - ay) * done) * side - size / 2.0,
+        ui_core.vnode.named(
+            ui_core.vnode.clickable(
+                ui_core.vnode.key_indexed("pick\(lane)", id),
+                [
+                    W(size),
+                    H(size),
+                    Radius(size / 2.0),
+                    Bg(hex(
+                        if reply {
+                            REPLY
+                        } else {
+                            VALUE
+                        },
+                    )),
+                    Border(
+                        width: if chosen {
+                            3.0
+                        } else {
+                            0.0
+                        },
+                        color: hex(CUT),
+                    ),
+                    HitSlop(x: 6.0, y: 6.0),
+                    NoTabStop,
+                    Cursor(CursorPointer),
+                ],
+                [],
+                Pick(int.truncate(lane), int.truncate(id)),
+                [],
+            ), "Message \(id) from \(p.from) to \(p.to)",
+        ),
+    )
+}
+
+fn picture(app: App, lane: u64, side: f32) -> El {
+    let l = app.lab.lanes[lane]
+    let sent = board.sent(app.lab)
+    let cut = maelstrom_sim.cluster.cut(l.cluster)
+    let mut kids: List[El] = list.new()
+    for i in 0 .. board.NODES {
+        for near in maelstrom_sim.cluster.state(l.cluster, i).neighbours {
+            let j = board.index(near.id)
+            if i < j {
+                let severed = match cut {
+                    Some(s) => s[i] != s[j],
+                    None => false,
+                }
+                list.push(mut kids, edge(lane, i, j, side, severed))
+            }
+        }
+    }
+    for i in 0 .. board.NODES {
+        list.push(mut kids, node_view(app, lane, i, side, sent))
+    }
+    for (id, p) in maelstrom_sim.cluster.flight(l.cluster) {
+        if string.starts_with(p.from, "n") && string.starts_with(p.to, "n") {
+            list.push(mut kids, packet_view(app, lane, id, p, side))
+        }
+    }
+    ui_core.vnode.box_v([W(side), H(side), Shrink(0.0)], take kids)
+}
+
+/// The kind of message a line carries, such as `gossip`.
+fn kind_of(line: String) -> String {
+    let mut kind = "a message"
+    region r {
+        if let Ok(doc) = std.json.parse(r, line) {
+            if let Some(body) = std.json.field(doc, "body") {
+                if let Ok(text) = std.json.text_field(body, "type") {
+                    kind = string.from(text)
+                }
+            }
+        }
+    }
+    kind
+}
+
+fn told(what: maelstrom_sim.cluster.Happening) -> Option[String] {
+    match what {
+        Sent(id, from, to, line) => {
+            if string.starts_with(from, "c") {
+                Some("\(to) hears \(kind_of(line)) from a client")
+            } else if string.starts_with(to, "n") {
+                Some("\(from) sends \(kind_of(line)) to \(to), message \(id)")
+            } else {
+                None
+            }
+        },
+        Lost(id, Partitioned) => Some("message \(id) is lost at the cut"),
+        Lost(id, Dropped) => Some("message \(id) is dropped by hand"),
+        Lost(id, Unlucky) => Some("message \(id) is lost"),
+        Divided(_) => Some("the network is cut"),
+        Healed => Some("the network heals"),
+        _ => None,
+    }
+}
+
+fn recent(app: App, lane: u64, many: u64) -> El {
+    let history = maelstrom_sim.cluster.history(app.lab.lanes[lane].cluster)
+    let mut kids: List[El] = list.new()
+    let mut i = list.len(history)
+    while i > 0 && list.len(kids) < many {
+        i -= 1
+        if let Some(take line) = told(history[i].what) {
+            list.push(
+                mut kids,
+                ui_core.vnode.text_v(
+                    "\(history[i].at_ms) ms  \(line)",
+                    [FontSize(12.0), TextColor(hex(QUIET)), NoWrap, Ellipsis],
+                ),
+            )
+        }
+    }
+    ui_core.vnode.col([Gap(3.0), H(18.0 * real(many)), Clip], take kids)
+}
+
+fn figure(app: App, name: String, take value: String, label: String) -> El {
+    ui_core.vnode.col(
+        [Gap(1.0), MinW(84.0)],
+        [tagged(app, name, take value, 17.0), words(string.from(label), 12.0, QUIET)],
+    )
+}
+
+fn lane_view(app: App, lane: u64, side: f32) -> El {
+    let l = app.lab.lanes[lane]
+    let sent = board.sent(app.lab)
+    let total = maelstrom_sim.cluster.server_messages(l.cluster)
+    let tenths = if sent == 0 {
+        0
+    } else {
+        total * 10 / sent
+    }
+    let arrived = match l.took_ms {
+        Some(ms) => "\(ms) ms",
+        None => "not yet",
+    }
+    let (title, how) = if lane == 0 {
+        ("Simple", "Each node tells its grid neighbours at once and repeats until they confirm.")
+    } else {
+        ("Batched", "Nodes save up values and pass them through n0, which tells everyone.")
+    }
+    let key: u32 = int.truncate(lane)
+    ui_core.vnode.col(
+        [
+            Gap(12.0),
+            Pad(16.0),
+            Bg(hex(CARD)),
+            Border(width: 1.0, color: hex(LINE)),
+            Radius(10.0),
+            W(side + 34.0),
+            Shrink(0.0),
+        ],
+        [
+            ui_core.vnode.col(
+                [Gap(3.0), H(56.0)],
+                [
+                    tagged(app, "title\(lane)", string.from(title), 18.0),
+                    words(string.from(how), 13.0, QUIET),
+                ],
+            ),
+            picture(app, lane, side),
+            ui_core.vnode.row(
+                [Gap(12.0), Wrap],
+                [
+                    figure(
+                        app, "reached\(lane)", "\(board.reached(l, sent)) of \(board.NODES)",
+                        "know everything",
+                    ),
+                    figure(app, "took\(lane)", take arrived, "to reach all"),
+                    figure(app, "total\(lane)", "\(total)", "messages"),
+                    figure(app, "each\(lane)", "\(tenths / 10).\(tenths % 10)", "per value"),
+                    figure(app, "retries\(lane)", "\(board.retries(l))", "repeats"),
+                ],
+            ),
+            ui_core.vnode.row(
+                [Gap(8.0), Wrap],
+                [
+                    ui_core.vnode.named(
+                        control(
+                            "Drop message",
+                            DropIt(key),
+                            false,
+                        ), "Drop a message on the \(title) side",
+                    ),
+                    ui_core.vnode.named(
+                        control(
+                            "Delay it 1 s",
+                            DelayIt(key),
+                            false,
+                        ), "Delay a message on the \(title) side by a second",
+                    ),
+                ],
+            ),
+            recent(app, lane, 5),
+        ],
+    )
+}
+
+fn scrubber(app: App, width: f32) -> El {
+    let end = real(board.END_MS)
+    let here = width * real(app.lab.now_ms) / end
+    let mut kids: List[El] = list.new()
+    list.push(
+        mut kids,
+        at(
+            ui_core.vnode.key_str("rail"),
+            0.0,
+            13.0,
+            ui_core.vnode.box_v([W(width), H(4.0), Radius(2.0), Bg(hex(LINE)), NoPointer], []),
+        ),
+    )
+    list.push(
+        mut kids,
+        at(
+            ui_core.vnode.key_str("past"),
+            0.0,
+            13.0,
+            ui_core.vnode.box_v([W(here), H(4.0), Radius(2.0), Bg(hex(INK)), NoPointer], []),
+        ),
+    )
+    for i in 0 .. list.len(app.lab.acts) {
+        let a = app.lab.acts[i]
+        let color = match a.what {
+            Ask(_, _, _) => VALUE,
+            Heal => FULL,
+            _ => CUT,
+        }
+        list.push(
+            mut kids,
+            at(
+                ui_core.vnode.key_indexed("act", i),
+                width * real(a.at_ms) / end - 1.5,
+                7.0,
+                ui_core.vnode.box_v([W(3.0), H(16.0), Radius(1.5), Bg(hex(color)), NoPointer], []),
+            ),
+        )
+    }
+    list.push(
+        mut kids,
+        at(
+            ui_core.vnode.key_str("head"),
+            here - 8.0,
+            7.0,
+            ui_core.vnode.box_v(
+                [
+                    W(16.0),
+                    H(16.0),
+                    Radius(8.0),
+                    Bg(hex(CARD)),
+                    Border(width: 3.0, color: hex(INK)),
+                    NoPointer,
+                ],
+                [],
+            ),
+        ),
+    )
+    ui_core.vnode.described(
+        ui_core.vnode.keyed_box(
+            ui_core.vnode.key_str(SCRUB),
+            [
+                W(width),
+                H(30.0),
+                Draggable,
+                Cursor(CursorGrab),
+                SemRole(RoleSlider),
+                SemRange(now: real(app.lab.now_ms), min: 0.0, max: end),
+            ],
+            take kids,
+        ),
+        "Simulated time",
+        seconds(app.lab.now_ms),
+    )
+}
+
+fn page(app: App) -> El {
+    let w = app.host.width
+    let wide = w >= 820.0
+    let side = if wide {
+        lesser(greater(lesser((w - 48.0) / 2.0 - 34.0, app.host.height - 470.0), 300.0), 560.0)
+    } else {
+        lesser(w - 66.0, 460.0)
+    }
+    let full = if wide {
+        2.0 * side + 84.0
+    } else {
+        side + 34.0
+    }
+    let cut = option.is_some(maelstrom_sim.cluster.cut(app.lab.lanes[0].cluster))
+    let rate = match app.slow {
+        1 => "Full speed",
+        4 => "Quarter speed",
+        _ => "1/20 speed",
+    }
+    let boards: List[El] = [lane_view(app, 0, side), lane_view(app, 1, side)]
+    ui_core.vnode.scroll_free(
+        ui_core.vnode.key_str("page"),
+        [W(w), H(app.host.height), ScrollY],
+        ui_core.vnode.col(
+            [AlignItems(AlignCenter), PadXY(x: 16.0, y: 14.0), Gap(12.0), W(w)],
+            [
+                ui_core.vnode.col(
+                    [W(full), Gap(10.0)],
+                    [
+                        ui_core.vnode.row(
+                            [Gap(12.0), Wrap, AlignItems(AlignCenter)],
+                            [
+                                tagged(app, "clock", seconds(app.lab.now_ms), 22.0),
+                                words("simulated, seed \(app.lab.seed)", 13.0, QUIET),
+                                words(
+                                    "Click a node to send both sides the next value.",
+                                    13.0,
+                                    QUIET,
+                                ),
+                            ],
+                        ),
+                        scrubber(app, full),
+                        ui_core.vnode.row(
+                            [Gap(8.0), Wrap],
+                            [
+                                control(
+                                    if app.playing {
+                                        "Pause"
+                                    } else {
+                                        "Play"
+                                    },
+                                    Play,
+                                    true,
+                                ),
+                                control("Back 50 ms", StepBack, false),
+                                control("Next event", StepOn, false),
+                                control(rate, Slower, false),
+                                control("Cut 10 from 15", Split, false),
+                                control("Cut off n0", Isolate, false),
+                                control("Heal", Heal, cut),
+                                control("Replay", Again, false),
+                                control("New seed", Reseed, false),
+                            ],
+                        ),
+                    ],
+                ),
+                if wide {
+                    ui_core.vnode.row([Gap(16.0)], take boards)
+                } else {
+                    ui_core.vnode.col([Gap(16.0)], take boards)
+                },
+            ],
+        ),
+    )
+}
+
+fn shown(app: App, name: String) -> String {
+    option.unwrap(ui_core.root.text_value(app.sess.root, ui_core.vnode.key_str(name)))
+}
+
+fn center(app: App, key: u64) -> (f32, f32) {
+    let r = option.unwrap(ui_core.root.rect_of_key(app.sess.root, key))
+    (r.x + r.w / 2.0, r.y + r.h / 2.0)
+}
+
+fn press(mut app: App, x: f32, y: f32, wall: f64) {
+    let mut evs: List[ui_host_web.protocol.WebEvent] = list.new()
+    list.push(mut evs, EvPointerMove(x, y))
+    list.push(mut evs, EvPointerDown(x, y, button: 0, mods: 0, clicks: 1))
+    list.push(mut evs, EvPointerUp(x, y, button: 0, mods: 0))
+    let _ = step(mut app, take evs, wall)
+}
+
+fn press_key(mut app: App, key: u64, wall: f64) {
+    let (x, y) = center(app, key)
+    press(mut app, x, y, wall)
+}
+
+fn tap(mut app: App, name: String, wall: f64) {
+    press_key(mut app, ui_core.vnode.key_str(name), wall)
+}
+
+fn watch(mut app: App, from: f64, frames: u64) -> f64 {
+    let mut wall = from
+    for _ in 0 .. frames {
+        wall += 100.0
+        let _ = step(mut app, list.new(), wall)
+    }
+    wall
+}
+
+/// Through the page's own events: the first frame shows both clusters at work, a cut keeps a
+/// value from crossing until it heals, and dragging back shows the cut again.
+@test
+fn the_page_shows_a_cut_heals_it_and_goes_back() -> Result[(), ()] {
+    let mut app = open(1280.0, 900.0, 1.0)
+    let first = step(mut app, list.new(), 1000.0)
+    assert(first.rendered && first.wants_frames)
+    assert(shown(app, "clock") == "0.00 s")
+    assert(shown(app, "reached0") == "1 of 25" && shown(app, "reached1") == "1 of 25")
+
+    tap(mut app, "Quarter speed", 1000.0)
+    tap(mut app, "1/20 speed", 1000.0)
+    let mut wall = watch(mut app, 1000.0, 30)
+    assert(shown(app, "reached0") == "25 of 25" && shown(app, "reached1") == "25 of 25")
+
+    tap(mut app, "Cut 10 from 15", wall)
+    press_key(mut app, ui_core.vnode.key_indexed("node0", 24), wall)
+    wall = watch(mut app, wall, 20)
+    assert(shown(app, "reached0") == "15 of 25" && shown(app, "took0") == "not yet")
+    let cut_at = app.lab.now_ms
+    let before = shown(app, "total0")
+
+    tap(mut app, "Heal", wall)
+    wall = watch(mut app, wall, 40)
+    assert(shown(app, "reached0") == "25 of 25" && shown(app, "reached1") == "25 of 25")
+
+    let r = option.unwrap(ui_core.root.rect_of_key(app.sess.root, ui_core.vnode.key_str(SCRUB)))
+    let x = r.x + r.w * real(cut_at - 100) / real(board.END_MS)
+    let y = r.y + r.h / 2.0
+    let mut evs: List[ui_host_web.protocol.WebEvent] = list.new()
+    list.push(mut evs, EvPointerDown(x: r.x + r.w / 2.0, y, button: 0, mods: 0, clicks: 1))
+    list.push(mut evs, EvPointerMove(x, y))
+    list.push(mut evs, EvPointerUp(x, y, button: 0, mods: 0))
+    let _ = step(mut app, take evs, wall)
+    assert(!app.playing)
+    assert(app.lab.now_ms <= cut_at && app.lab.now_ms + 300 > cut_at)
+    assert(shown(app, "reached0") == "15 of 25")
+    let rest = cut_at
+    board.seek(mut app.lab, rest)
+    app.dirty = true
+    let _ = step(mut app, list.new(), wall)
+    assert(shown(app, "total0") == before)
+    Ok(())
+}

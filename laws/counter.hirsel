@@ -19,10 +19,14 @@ fn totals(mut c: Cluster) -> List[Option[i64]] {
     let first = list.len(maelstrom_sim.cluster.operations(c))
     let nodes = maelstrom_sim.cluster.node_count(c)
     for i in 0 .. nodes {
-        let _ = maelstrom_sim.cluster.ask(mut c, 9, i, "{\"type\":\"read\"}")
+        maelstrom_sim.cluster.apply(
+            glomers.counter.program(),
+            mut c,
+            Ask(9, i, "{\"type\":\"read\"}"),
+        )
     }
     let until = maelstrom_sim.cluster.now_ms(c) + 20000
-    maelstrom_sim.cluster.apply(mut c, RunTo(until))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(until))
     let mut out: List[Option[i64]] = list.new()
     for i in 0 .. nodes {
         let answer: Option[i64] = match maelstrom_sim.cluster.operations(c)[first + i].answer {
@@ -37,12 +41,16 @@ fn totals(mut c: Cluster) -> List[Option[i64]] {
 /// The swap that adds 5 runs, and its reply is lost.
 fn swap_reply_lost(strategy: glomers.counter.Strategy) -> List[Option[i64]] {
     let mut c = start(client.config(3, 1), strategy)
-    maelstrom_sim.cluster.apply(mut c, RunTo(1000))
-    maelstrom_sim.cluster.apply(mut c, Ask(0, 0, "{\"type\":\"add\",\"delta\":5}"))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(1000))
+    maelstrom_sim.cluster.apply(
+        glomers.counter.program(),
+        mut c,
+        Ask(0, 0, "{\"type\":\"add\",\"delta\":5}"),
+    )
     let mut replies = 0u64
     let mut lost = false
     while !lost {
-        maelstrom_sim.cluster.apply(mut c, Step)
+        maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, Step)
         for (id, p) in maelstrom_sim.cluster.flight(c) {
             if p.from == maelstrom.kv.SEQUENTIAL && string.contains(p.line, "cas_ok") {
                 replies = id
@@ -50,8 +58,8 @@ fn swap_reply_lost(strategy: glomers.counter.Strategy) -> List[Option[i64]] {
             }
         }
     }
-    maelstrom_sim.cluster.apply(mut c, Drop(replies))
-    maelstrom_sim.cluster.apply(mut c, RunTo(20000))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, Drop(replies))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(20000))
     totals(mut c)
 }
 
@@ -71,19 +79,24 @@ pub fn campaign(seed: u64, strategy: glomers.counter.Strategy) -> client.Report 
     for _ in 0u64 .. 80 {
         let node = std.sim.world.pick(mut plan, 3)
         if std.sim.world.pick(mut plan, 4) == 0 {
-            maelstrom_sim.cluster.apply(mut c, Ask(node, node, "{\"type\":\"read\"}"))
+            maelstrom_sim.cluster.apply(
+                glomers.counter.program(),
+                mut c,
+                Ask(node, node, "{\"type\":\"read\"}"),
+            )
         } else {
             let delta: i64 = int.narrow(std.sim.world.pick(mut plan, 9))
             sum += delta
             maelstrom_sim.cluster.apply(
+                glomers.counter.program(),
                 mut c,
                 Ask(node, node, "{\"type\":\"add\",\"delta\":\(delta)}"),
             )
         }
         let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 90)
-        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+        maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(until))
     }
-    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 30000))
+    maelstrom_sim.cluster.apply(glomers.counter.program(), mut c, RunTo(client.STORM_MS + 30000))
     let mut problems: List[String] = list.new()
     for op in maelstrom_sim.cluster.operations(c) {
         if option.is_none(op.answer) {

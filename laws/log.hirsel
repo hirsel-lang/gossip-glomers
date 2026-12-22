@@ -160,6 +160,7 @@ fn commits(ops: List[maelstrom_sim.cluster.Operation], mut problems: List[String
 }
 
 fn play[S, N](
+    p: maelstrom.node.Program[S, glomers.log.Body, N],
     mut c: maelstrom_sim.cluster.Cluster[S, glomers.log.Body, N],
     seed: u64,
 ) -> client.Report {
@@ -175,19 +176,19 @@ fn play[S, N](
             2 => "{\"type\":\"list_committed_offsets\",\"keys\":[\"a\",\"b\",\"c\"]}",
             _ => "{\"type\":\"send\",\"key\":\"\(key)\",\"msg\":\(i)}",
         }
-        maelstrom_sim.cluster.apply(mut c, Ask(node, node, body))
+        maelstrom_sim.cluster.apply(p, mut c, Ask(node, node, body))
         let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 80)
-        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+        maelstrom_sim.cluster.apply(p, mut c, RunTo(until))
     }
-    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 60000))
+    maelstrom_sim.cluster.apply(p, mut c, RunTo(client.STORM_MS + 60000))
     let last = list.len(maelstrom_sim.cluster.operations(c))
     for node in 0u64 .. 2 {
         // Messages are still lost now and then, and a node may refuse.
         let mut answered = false
         while !answered {
-            maelstrom_sim.cluster.apply(mut c, Ask(9, node, poll(keys(), 0)))
+            maelstrom_sim.cluster.apply(p, mut c, Ask(9, node, poll(keys(), 0)))
             let until = maelstrom_sim.cluster.now_ms(c) + 20000
-            maelstrom_sim.cluster.apply(mut c, RunTo(until))
+            maelstrom_sim.cluster.apply(p, mut c, RunTo(until))
             let ops = maelstrom_sim.cluster.operations(c)
             if let Some((_, PollOk(_))) = reply(ops[list.len(ops) - 1]) {
                 answered = true
@@ -213,7 +214,7 @@ pub fn campaign(seed: u64, strategy: Strategy) -> client.Report {
                     glomers.log_local.new()
                 },
             )
-            play(mut c, seed)
+            play(program, mut c, seed)
         },
         Slots => {
             let program = glomers.log_slots.program()
@@ -224,7 +225,7 @@ pub fn campaign(seed: u64, strategy: Strategy) -> client.Report {
                     glomers.log_slots.new("\(i)")
                 },
             )
-            play(mut c, seed)
+            play(program, mut c, seed)
         },
         Owners => {
             let program = glomers.log_owners.program()
@@ -235,7 +236,7 @@ pub fn campaign(seed: u64, strategy: Strategy) -> client.Report {
                     glomers.log_owners.new()
                 },
             )
-            play(mut c, seed)
+            play(program, mut c, seed)
         },
     }
 }

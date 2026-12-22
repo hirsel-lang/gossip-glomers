@@ -7,7 +7,7 @@ pub fn config(seed: u64, nodes: u64) -> maelstrom_sim.cluster.Config {
         latency_ms: 10,
         jitter_ms: 20,
         loss_percent: 0,
-        schedule: None,
+        episodes: [],
     )
 }
 
@@ -66,18 +66,31 @@ pub const STORM_MS: u64 = 4000
 /// Uneven delays, lost messages and partitions that end by `STORM_MS`.
 pub fn storm(seed: u64, nodes: u64) -> maelstrom_sim.cluster.Config {
     let mut plan = std.sim.world.plan(seed)
+    let schedule = std.sim.partition.schedule(
+        mut plan,
+        nodes,
+        200000000,
+        (STORM_MS - 400) * 1000000,
+    )
+    let mut episodes: List[maelstrom_sim.cluster.Episode] = list.new()
+    for e in schedule.episodes {
+        list.push(
+            mut episodes,
+            maelstrom_sim.cluster.Episode(
+                starts_ms: e.starts_ns / 1000000,
+                ends_ms: e.ends_ns / 1000000,
+                side: clone(e.side),
+                open: e.open,
+            ),
+        )
+    }
     maelstrom_sim.cluster.Config(
         seed,
         nodes,
         latency_ms: 5,
         jitter_ms: 40,
         loss_percent: 8,
-        schedule: Some(std.sim.partition.schedule(
-            mut plan,
-            nodes,
-            200000000,
-            (STORM_MS - 400) * 1000000,
-        )),
+        episodes: take episodes,
     )
 }
 

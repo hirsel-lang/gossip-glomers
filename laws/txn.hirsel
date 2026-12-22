@@ -97,10 +97,10 @@ fn finals(mut c: Cluster, keys: String) -> List[List[client.Access]] {
     let first = list.len(maelstrom_sim.cluster.operations(c))
     let nodes = maelstrom_sim.cluster.node_count(c)
     for i in 0 .. nodes {
-        maelstrom_sim.cluster.apply(mut c, Ask(9, i, clone(keys)))
+        maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, Ask(9, i, clone(keys)))
     }
     let now = maelstrom_sim.cluster.now_ms(c)
-    maelstrom_sim.cluster.apply(mut c, RunTo(now))
+    maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(now))
     let mut out: List[List[client.Access]] = list.new()
     for i in 0 .. nodes {
         match maelstrom_sim.cluster.operations(c)[first + i].answer {
@@ -114,13 +114,18 @@ fn finals(mut c: Cluster, keys: String) -> List[List[client.Access]] {
 fn intermediate(strategy: glomers.txn.Strategy) -> List[String] {
     let mut c = start(client.config(1, 2), strategy)
     maelstrom_sim.cluster.apply(
+        glomers.txn.program(),
         mut c,
         Ask(0, 0, "{\"type\":\"txn\",\"txn\":[[\"w\",1,10],[\"w\",1,11]]}"),
     )
     for _ in 0u64 .. 40 {
-        maelstrom_sim.cluster.apply(mut c, Ask(1, 1, "{\"type\":\"txn\",\"txn\":[[\"r\",1,null]]}"))
+        maelstrom_sim.cluster.apply(
+            glomers.txn.program(),
+            mut c,
+            Ask(1, 1, "{\"type\":\"txn\",\"txn\":[[\"r\",1,null]]}"),
+        )
         let until = maelstrom_sim.cluster.now_ms(c) + 3
-        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+        maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(until))
     }
     judge(maelstrom_sim.cluster.operations(c))
 }
@@ -139,14 +144,16 @@ fn one_of_two_opposed_transactions_wins_every_key() -> Result[(), ()] {
     for strategy in ([EachWrite, FinalWrites] : List[glomers.txn.Strategy]) {
         let mut c = start(client.config(1, 2), strategy)
         maelstrom_sim.cluster.apply(
+            glomers.txn.program(),
             mut c,
             Ask(0, 0, "{\"type\":\"txn\",\"txn\":[[\"w\",1,7],[\"w\",2,7]]}"),
         )
         maelstrom_sim.cluster.apply(
+            glomers.txn.program(),
             mut c,
             Ask(1, 1, "{\"type\":\"txn\",\"txn\":[[\"w\",2,8],[\"w\",1,8]]}"),
         )
-        maelstrom_sim.cluster.apply(mut c, RunTo(5000))
+        maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(5000))
         let held = finals(mut c, "{\"type\":\"txn\",\"txn\":[[\"r\",1,null],[\"r\",2,null]]}")
         assert(option.is_some(held[0][0].value))
         assert(held[0][0].value == held[0][1].value)
@@ -183,12 +190,12 @@ pub fn campaign(seed: u64, strategy: glomers.txn.Strategy) -> client.Report {
             }
         }
         string.push(mut body, "]}")
-        maelstrom_sim.cluster.apply(mut c, Ask(node, node, body))
+        maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, Ask(node, node, body))
         let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 80)
-        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+        maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(until))
     }
     let mut problems = judge(maelstrom_sim.cluster.operations(c))
-    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 30000))
+    maelstrom_sim.cluster.apply(glomers.txn.program(), mut c, RunTo(client.STORM_MS + 30000))
     let held = finals(
         mut c,
         "{\"type\":\"txn\",\"txn\":[[\"r\",0,null],[\"r\",1,null],[\"r\",2,null],[\"r\",3,null],[\"r\",4,null]]}",

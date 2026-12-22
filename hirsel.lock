@@ -1,6 +1,38 @@
 // hirsel.lock: written by hirsel; do not edit.
 pkg_v1.Lock(
     packages: [
+        ("hirsel.ai/ui_core@0", LockRow(
+            kind: Published(
+                version: "0.1.0",
+                root: "sha256:e3ba8d40aa27f6fc5b5259a050a29aee6ba89bf48dd60e0ea8f1ad86e5f42aae",
+                source: Via("hirsel.ai/ui_host_web@0"),
+            ),
+            edges: ["hirsel.ai/ui_edit@0", "hirsel.ai/ui_text@0", "std@1"],
+        )),
+        ("hirsel.ai/ui_edit@0", LockRow(
+            kind: Published(
+                version: "0.1.0",
+                root: "sha256:7a7219cb70ba788a4e6ce90089a1d8239910e88da9f79d3485e35a8e2468ad20",
+                source: Via("hirsel.ai/ui_core@0"),
+            ),
+            edges: ["hirsel.ai/ui_text@0", "std@1"],
+        )),
+        ("hirsel.ai/ui_host_web@0", LockRow(
+            kind: Published(
+                version: "0.1.0",
+                root: "sha256:ee4346dca8aa7182f949e61b3147f8cfaecdbad2b0c2bc296cc6a24c8b5e757a",
+                source: Git(url: "https://github.com/hirsel-lang/ui", rev: "3e0d076ea112861287b6b2608c41c16ec29fc2f3", dir: Some("ui_host_web")),
+            ),
+            edges: ["hirsel.ai/ui_core@0", "hirsel.ai/ui_text@0", "std@1"],
+        )),
+        ("hirsel.ai/ui_text@0", LockRow(
+            kind: Published(
+                version: "0.1.0",
+                root: "sha256:5958897b64d960ce9e4e2363c5e1ce56a51e26a70cd35f73bb64fbfb2221dee4",
+                source: Via("hirsel.ai/ui_core@0"),
+            ),
+            edges: ["std@1"],
+        )),
         ("local/broadcast@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -91,6 +123,13 @@ pkg_v1.Lock(
                 dir: "packages/maelstrom_stdio",
             ),
             edges: ["local/maelstrom@0", "std@1"],
+        )),
+        ("local/playground@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "playground",
+            ),
+            edges: ["hirsel.ai/ui_core@0", "hirsel.ai/ui_host_web@0", "hirsel.ai/ui_text@0", "local/glomers@0", "local/maelstrom_sim@0", "std@1"],
         )),
         ("local/txn_each@0", LockRow(
             kind: Member(

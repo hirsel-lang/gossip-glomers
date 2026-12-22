@@ -50,6 +50,14 @@ pub type Outgoing: send {
 
 type Waiting[C] = Call(C) | Timer(C)
 
+type Content[
+    B,
+] = Init(String, List[String]) | ErrorBody(u64, String) | Body(B) | Undecodable(Problem)
+
+/// A message as the program left it. Its text is written when it goes out, so
+/// a node holds data and no functions.
+type Draft[B] = Say(String, B, Option[u64], Option[u64]) | Written(Outgoing)
+
 type Incoming[B] {
     from: String,
     to: String,
@@ -58,14 +66,9 @@ type Incoming[B] {
     content: Content[B]
 }
 
-type Content[
-    B,
-] = Init(String, List[String]) | ErrorBody(u64, String) | Body(B) | Undecodable(Problem)
-
 /// Identity, correlation, timers and the outbox of one node. It performs no I/O
 /// and reads no clock.
 pub opaque type Node[B, C] {
-    codec: Codec[B],
     id: String,
     peers: List[String],
     started: bool,
@@ -73,13 +76,12 @@ pub opaque type Node[B, C] {
     next_id: u64,
     waiting: Map[u64, Waiting[C]],
     due: Heap[(u64, u64)],
-    outbox: List[Outgoing],
+    outbox: List[Draft[B]],
     log: List[String]
 }
 
-pub fn new[B, C](codec: Codec[B]) -> Node[B, C] {
+pub fn new[B, C]() -> Node[B, C] {
     Node(
-        codec,
         id: string.new(),
         peers: list.new(),
         started: false,
@@ -134,10 +136,17 @@ pub fn definite(f: Failure) -> bool noalloc {
     }
 }
 
-fn post[B, C](mut n: Node[B, C], to: String, body: B, msg_id: Option[u64], reply_to: Option[u64]) {
+fn write[B](
+    codec: Codec[B],
+    from: String,
+    to: String,
+    body: B,
+    msg_id: Option[u64],
+    reply_to: Option[u64],
+) -> Outgoing {
     let mut b = std.json.builder()
     std.json.begin_object(mut b)
-    n.codec.encode(body, mut b)
+    codec.encode(body, mut b)
     if let Some(id) = msg_id {
         std.json.builder_field_u64(mut b, "msg_id", id)
     }
@@ -145,31 +154,30 @@ fn post[B, C](mut n: Node[B, C], to: String, body: B, msg_id: Option[u64], reply
         std.json.builder_field_u64(mut b, "in_reply_to", id)
     }
     std.json.end_object(mut b)
-    let text = std.json.finish_builder(take b)
-    enclose(mut n, to, text)
+    enclose(from, to, std.json.finish_builder(take b))
 }
 
-fn enclose[B, C](mut n: Node[B, C], to: String, body: String) {
+fn enclose(from: String, to: String, body: String) -> Outgoing {
     let mut line = string.with_capacity(string.byte_len(body) + 48)
     string.push(mut line, "{\"src\":")
-    std.json.push_quoted(mut line, n.id)
+    std.json.push_quoted(mut line, from)
     string.push(mut line, ",\"dest\":")
     std.json.push_quoted(mut line, to)
     string.push(mut line, ",\"body\":")
     string.push(mut line, body)
     string.push(mut line, "}")
-    list.push(mut n.outbox, Outgoing(to: clone(to), line: take line))
+    Outgoing(to: clone(to), line: take line)
 }
 
 /// Sends a message that expects no reply.
-pub fn send[B, C](mut n: Node[B, C], to: String, body: B) {
-    post(mut n, to, body, None, None)
+pub fn send[B, C](mut n: Node[B, C], to: String, take body: B) {
+    list.push(mut n.outbox, Say(clone(to), take body, None, None))
 }
 
 /// Answers a request. A request without a message ID gets no answer.
-pub fn reply[B, C](mut n: Node[B, C], r: Request, body: B) {
+pub fn reply[B, C](mut n: Node[B, C], r: Request, take body: B) {
     if let Some(id) = r.id {
-        post(mut n, r.from, body, None, Some(id))
+        list.push(mut n.outbox, Say(clone(r.from), take body, None, Some(id)))
     }
 }
 
@@ -187,7 +195,8 @@ pub fn refuse[B, C](mut n: Node[B, C], r: Request, code: u64, reason: String) {
     std.json.builder_field_str(mut b, "text", reason)
     std.json.end_object(mut b)
     let text = std.json.finish_builder(take b)
-    enclose(mut n, r.from, text)
+    let out = enclose(n.id, r.from, text)
+    list.push(mut n.outbox, Written(take out))
 }
 
 fn wait[B, C](mut n: Node[B, C], after_ms: u64, take w: Waiting[C]) -> u64 {
@@ -200,9 +209,9 @@ fn wait[B, C](mut n: Node[B, C], after_ms: u64, take w: Waiting[C]) -> u64 {
 
 /// Sends a request. `note` comes back once: in `Answered`, or in `Failed` when
 /// the peer refuses or `timeout_ms` passes. A reply after that is dropped.
-pub fn call[B, C](mut n: Node[B, C], to: String, body: B, timeout_ms: u64, take note: C) {
+pub fn call[B, C](mut n: Node[B, C], to: String, take body: B, timeout_ms: u64, take note: C) {
     let id = wait(mut n, timeout_ms, Call(take note))
-    post(mut n, to, body, Some(id), None)
+    list.push(mut n.outbox, Say(clone(to), take body, Some(id), None))
 }
 
 /// Delivers `Woke(note)` once, `after_ms` from now.
@@ -255,7 +264,7 @@ pub fn receive[S, B, C](
     line: String,
 ) {
     n.now_ms = order.max(n.now_ms, now_ms)
-    match decode(n.codec, line) {
+    match decode(p.codec, line) {
         Ok(take m) => accept(p, mut s, mut n, take m),
         Error(reason) => log(mut n, "dropped a malformed message (\(reason)): \(line)"),
     }
@@ -370,7 +379,8 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
             std.json.builder_field_opt_u64(mut b, "in_reply_to", id)
             std.json.end_object(mut b)
             let text = std.json.finish_builder(take b)
-            enclose(mut n, request.from, text)
+            let out = enclose(n.id, request.from, text)
+            list.push(mut n.outbox, Written(take out))
             p.on(mut s, mut n, Started)
         },
         Body(take b) => {
@@ -392,8 +402,20 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
 }
 
 /// Takes the lines sent since the last call, in order.
-pub fn take_outbox[B, C](mut n: Node[B, C]) -> List[Outgoing] {
-    replace(mut n.outbox, list.new())
+pub fn take_outbox[B, C](codec: Codec[B], mut n: Node[B, C]) -> List[Outgoing] {
+    let mut out: List[Outgoing] = list.with_capacity(list.len(n.outbox))
+    for take d in take replace(mut n.outbox, list.new()) {
+        match take d {
+            Say(
+                to,
+                body,
+                msg_id,
+                reply_to,
+            ) => list.push(mut out, write(codec, n.id, to, body, msg_id, reply_to)),
+            Written(take line) => list.push(mut out, take line),
+        }
+    }
+    out
 }
 
 /// Takes the log lines written since the last call.

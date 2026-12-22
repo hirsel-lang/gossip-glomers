@@ -14,7 +14,7 @@ pub fn run[S, B, C](
     take state: S,
 ) -> Result[(), Error] waits {
     let mut s = take state
-    let mut n: maelstrom.node.Node[B, C] = maelstrom.node.new(p.codec)
+    let mut n: maelstrom.node.Node[B, C] = maelstrom.node.new()
     let mut buffer: Bytes = list.with_capacity(65536)
     loop {
         let until = match maelstrom.node.next_wake(mut n) {
@@ -33,7 +33,7 @@ pub fn run[S, B, C](
         }
         list.drop_prefix(mut buffer, used)
         maelstrom.node.advance(p, mut s, mut n, now)
-        flush(mut n, output, errors)?
+        flush(p.codec, mut n, output, errors)?
         if ended {
             return Ok(())
         }
@@ -73,12 +73,13 @@ fn line[S, B, C](
 }
 
 fn flush[B, C](
+    codec: maelstrom.node.Codec[B],
     mut n: maelstrom.node.Node[B, C],
     output: Stdout,
     errors: Stderr,
 ) -> Result[(), Error] waits {
     let mut text = string.new()
-    for m in maelstrom.node.take_outbox(mut n) {
+    for m in maelstrom.node.take_outbox(codec, mut n) {
         string.push(mut text, m.line)
         string.push(mut text, "\n")
     }

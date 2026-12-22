@@ -1,0 +1,28 @@
+pkg_v1.Package(
+    name: "local/playground",
+    version: "0.1.0",
+    min_hirsel: "0.6.0",
+    description: Some("A 25-node broadcast to cut, heal, step and rewind in the browser."),
+    charge: ChargeV1,
+    sources: [
+        ("board.hirsel", "board"),
+        ("web.hirsel", "web"),
+    ],
+    compute_state: Some("web.App"),
+    compute_exports: Some(["web.open", "web.stage_font_chunk", "web.commit_font", "web.step"]),
+    compute: Some(Compute(
+        memory_pages: 1024,
+        wire_bytes: 4194304,
+        stack_bytes: 262144,
+        cleanup_bytes: 32768,
+    )),
+    dependencies: [
+        ("std", Toolchain(package: "std", major: 1, authority: [])),
+        ("glomers", Path(package: "local/glomers", major: 0, path: "../packages/glomers", authority: [])),
+        ("maelstrom_sim", Path(package: "local/maelstrom_sim", major: 0, path: "../packages/maelstrom_sim", authority: [])),
+        ("ui_host_web", Published(package: "hirsel.ai/ui_host_web", major: 0, root: "sha256:ee4346dca8aa7182f949e61b3147f8cfaecdbad2b0c2bc296cc6a24c8b5e757a", locator: Git(url: "https://github.com/hirsel-lang/ui", rev: "3e0d076ea112861287b6b2608c41c16ec29fc2f3", dir: Some("ui_host_web")), authority: [])),
+        ("ui_core", Published(package: "hirsel.ai/ui_core", major: 0, root: "sha256:e3ba8d40aa27f6fc5b5259a050a29aee6ba89bf48dd60e0ea8f1ad86e5f42aae", locator: Store, authority: [])),
+        ("ui_text", Published(package: "hirsel.ai/ui_text", major: 0, root: "sha256:5958897b64d960ce9e4e2363c5e1ce56a51e26a70cd35f73bb64fbfb2221dee4", locator: Store, authority: [])),
+    ],
+    tests: Some(Tests(sources: [], root_limit: Some(268435456), grants: [], runs: [])),
+)

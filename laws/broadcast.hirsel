@@ -23,10 +23,14 @@ fn missing(mut c: Cluster) -> List[(u64, i64)] {
     let nodes = maelstrom_sim.cluster.node_count(c)
     let first = list.len(maelstrom_sim.cluster.operations(c))
     for i in 0 .. nodes {
-        let _ = maelstrom_sim.cluster.ask(mut c, 9, i, "{\"type\":\"read\"}")
+        maelstrom_sim.cluster.apply(
+            glomers.broadcast.program(),
+            mut c,
+            Ask(9, i, "{\"type\":\"read\"}"),
+        )
     }
     let now = maelstrom_sim.cluster.now_ms(c)
-    maelstrom_sim.cluster.apply(mut c, RunTo(now))
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(now))
     let ops = maelstrom_sim.cluster.operations(c)
     let mut sent: List[i64] = list.new()
     let mut confirmed: List[i64] = list.new()
@@ -71,7 +75,7 @@ fn first_delivery_lost() -> List[maelstrom_sim.cluster.Input] {
 
 fn play(mut c: Cluster, inputs: List[maelstrom_sim.cluster.Input]) {
     for input in inputs {
-        maelstrom_sim.cluster.apply(mut c, input)
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, input)
     }
 }
 
@@ -102,19 +106,20 @@ pub fn campaign(seed: u64, nodes: u64, strategy: glomers.broadcast.Config) -> cl
     let mut plan = client.choices(seed)
     if let Given = strategy.overlay {
         for i in 0 .. nodes {
-            maelstrom_sim.cluster.apply(mut c, Ask(0, i, LINE))
+            maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, Ask(0, i, LINE))
         }
     }
     for value in 0u64 .. 60 {
         let node = std.sim.world.pick(mut plan, nodes)
         maelstrom_sim.cluster.apply(
+            glomers.broadcast.program(),
             mut c,
             Ask(node, node, "{\"type\":\"broadcast\",\"message\":\(value)}"),
         )
         let until = maelstrom_sim.cluster.now_ms(c) + std.sim.world.pick(mut plan, 100)
-        maelstrom_sim.cluster.apply(mut c, RunTo(until))
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(until))
     }
-    maelstrom_sim.cluster.apply(mut c, RunTo(client.STORM_MS + 60000))
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(client.STORM_MS + 60000))
     let mut problems: List[String] = list.new()
     for (node, value) in missing(mut c) {
         list.push(mut problems, "node \(node) lacks \(value)")

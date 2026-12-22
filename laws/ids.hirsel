@@ -10,9 +10,13 @@ fn ids(incarnation: String) -> List[String] {
         },
     )
     for i in 0u64 .. 60 {
-        let _ = maelstrom_sim.cluster.ask(mut c, i % 4, i % 3, "{\"type\":\"generate\"}")
+        maelstrom_sim.cluster.apply(
+            glomers.ids.program(),
+            mut c,
+            Ask(i % 4, i % 3, "{\"type\":\"generate\"}"),
+        )
     }
-    maelstrom_sim.cluster.apply(mut c, RunTo(0))
+    maelstrom_sim.cluster.apply(glomers.ids.program(), mut c, RunTo(0))
     let mut out: List[String] = list.new()
     for op in maelstrom_sim.cluster.operations(c) {
         list.push(mut out, option.unwrap(client.reply_text(op, "id")))
