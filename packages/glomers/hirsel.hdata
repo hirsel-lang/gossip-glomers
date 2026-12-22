@@ -14,6 +14,7 @@ pkg_v1.Package(
         ("log_slots.hirsel", "log_slots"),
         ("log_owners.hirsel", "log_owners"),
         ("txn.hirsel", "txn"),
+        ("version.hirsel", "version"),
     ],
     dependencies: [
         ("std", Toolchain(package: "std", major: 1, authority: [])),

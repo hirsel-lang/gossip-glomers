@@ -5,19 +5,10 @@ pub type Strategy: plain + key + send = EachWrite | FinalWrites
 
 pub type Op: plain + key + send = Read(i64, Option[i64]) | Write(i64, i64)
 
-/// Orders writes: a logical clock, then the node, then the position inside the
-/// transaction. All writes of one transaction share the first two, so two
-/// transactions are ordered the same way on every key.
-pub type Version: plain + key + send {
-    clock: u64,
-    node: u64,
-    step: u64
-}
-
 pub type Change: plain + key + send {
     key: i64,
     value: i64,
-    version: Version
+    version: version.Version
 }
 
 pub type Body = Txn(List[Op]) | TxnOk(List[Op]) | Replicate(List[Change]) | ReplicateOk
@@ -50,21 +41,10 @@ pub fn new(strategy: Strategy) -> State {
     State(strategy, clock: 0, store: map.new(), peers: list.new())
 }
 
-/// Whether `a` replaces `b`.
-pub fn newer(a: Version, b: Version) -> bool {
-    if a.clock != b.clock {
-        a.clock > b.clock
-    } else if a.node != b.node {
-        a.node > b.node
-    } else {
-        a.step > b.step
-    }
-}
-
 fn install(mut s: State, c: Change) {
     s.clock = order.max(s.clock, c.version.clock)
     match map.get(s.store, c.key) {
-        Some(old) if !newer(c.version, old.version) => (),
+        Some(old) if !version.newer(c.version, old.version) => (),
         _ => {
             let _ = map.insert(mut s.store, c.key, c)
         },
@@ -88,7 +68,7 @@ fn run(mut s: State, node: u64, ops: List[Op]) -> (List[Op], List[Change]) {
                 list.push(mut results, Read(key, found))
             },
             Write(key, value) => {
-                let c = Change(key, value, version: Version(clock, node, step: i))
+                let c = Change(key, value, version: version.Version(clock, node, step: i))
                 install(mut s, c)
                 list.push(mut changes, c)
                 list.push(mut results, Write(key, value))
@@ -213,9 +193,9 @@ fn number(x: std.json.Json, i: u64) -> Option[u64] {
 
 /// Reads `[key, value, clock, node, step]`.
 fn decode_change(x: std.json.Json) -> Option[Change] {
-    let version = Version(clock: number(x, 2)?, node: number(x, 3)?, step: number(x, 4)?)
+    let stamp = version.Version(clock: number(x, 2)?, node: number(x, 3)?, step: number(x, 4)?)
     let key = std.json.as_i64(std.json.array_get(x, 0)?)?
-    Some(Change(key, value: std.json.as_i64(std.json.array_get(x, 1)?)?, version))
+    Some(Change(key, value: std.json.as_i64(std.json.array_get(x, 1)?)?, version: stamp))
 }
 
 fn items[T](

@@ -1,0 +1,19 @@
+/// Orders writes: a logical clock, then the node, then the position inside the
+/// transaction. All writes of one transaction share the first two, so two
+/// transactions are ordered the same way on every key.
+pub type Version: plain + key + send {
+    clock: u64,
+    node: u64,
+    step: u64
+}
+
+/// Whether `a` replaces `b`.
+pub fn newer(a: Version, b: Version) -> bool {
+    if a.clock != b.clock {
+        a.clock > b.clock
+    } else if a.node != b.node {
+        a.node > b.node
+    } else {
+        a.step > b.step
+    }
+}

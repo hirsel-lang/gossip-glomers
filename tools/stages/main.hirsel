@@ -1,6 +1,7 @@
 // Runs stages against the external Maelstrom checker and judges each one.
 
-const USAGE: String = "usage: stages list | build | run STAGE... | run all\n"
+const USAGE: String =
+    "usage: stages list | build | run STAGE... | run all | judge STAGE... | judge all\n"
 
 const AT_ONCE: u64 = 3
 
@@ -76,6 +77,25 @@ fn ask(tasks: Tasks, cli: Exec, c: Clock, program: String, args: String) -> Stri
 
 fn building(node: String, io: Stdio) -> Launch {
     launch("hirsel", words("build --release nodes/\(node) -o .bin/\(node)"), "root", io)
+}
+
+fn revision(tasks: Tasks, cli: Exec, c: Clock) -> String waits {
+    let changed = ask(tasks, cli, c, "git", "status --porcelain --untracked-files=no")
+    let dirty = if string.is_empty(changed) {
+        ""
+    } else {
+        " with uncommitted changes"
+    }
+    "\(ask(tasks, cli, c, "git", "rev-parse HEAD"))\(dirty)"
+}
+
+/// The revision written beside binaries or a run.
+fn recorded(d: Dir, path: String) -> String waits {
+    let mut text = ""
+    if let Error(_) = std.file.read_string(d, mut text, path) {
+        return "unknown"
+    }
+    text
 }
 
 /// Builds the nodes a few at a time. One that fails is built again alone, for its message.
@@ -267,6 +287,8 @@ fn run(cli: Exec, c: Clock, d: Dir, out: Stdout, take stages: List[plan.Stage]) 
         say(out, "run tools/setup first")
         return false
     }
+    let built = recorded(d, ".bin/revision")
+    say(out, "nodes built from \(built)")
     let mut waiting = take stages
     list.reverse(mut waiting)
     let mut good = true
@@ -274,6 +296,10 @@ fn run(cli: Exec, c: Clock, d: Dir, out: Stdout, take stages: List[plan.Stage]) 
         let mut wave: List[Run] = list.new()
         while !list.is_empty(waiting) && joins(wave, waiting[list.len(waiting) - 1]) {
             let s = option.unwrap(list.pop(mut waiting))
+            if let Error(_) = std.file.write(d, ".runs/\(s.id)/revision", string.as_bytes(built)) {
+                say(out, "could not record the revision of \(s.id)")
+                good = false
+            }
             list.push(mut wave, start(cli, jar, take s))
         }
         let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 240000))
@@ -321,8 +347,20 @@ pub fn main(
             }
             true
         },
-        Some(command) if command == "build" => build(tasks, cli, c, out),
-        Some(command) if command == "run" && args.len(a) > 1 => {
+        Some(command) if command == "build" => {
+            // Taken first: an edit during the build must not pass for this revision.
+            let from = revision(tasks, cli, c)
+            let good = build(tasks, cli, c, out)
+            let after = revision(tasks, cli, c)
+            let text = if from == after {
+                from
+            } else {
+                "\(from), then changed during the build"
+            }
+            let kept = std.file.write(d, ".bin/revision", string.as_bytes(text))
+            good && result.is_ok(kept)
+        },
+        Some(command) if (command == "run" || command == "judge") && args.len(a) > 1 => {
             let mut chosen: List[plan.Stage] = list.new()
             for i in 1u64 .. args.len(a) {
                 let id = option.unwrap(args.get(a, i))
@@ -332,16 +370,17 @@ pub fn main(
                     }
                 }
             }
-            let changed = ask(tasks, cli, c, "git", "status --porcelain --untracked-files=no")
-            let dirty = if string.is_empty(changed) {
-                ""
+            say(out, "host \(ask(tasks, cli, c, "uname", "-srm"))\nMaelstrom 0.2.4")
+            if command == "run" {
+                run(cli, c, d, out, take chosen)
             } else {
-                " with uncommitted changes"
+                let mut all = true
+                for s in chosen {
+                    say(out, "run by \(recorded(d, ".runs/\(s.id)/revision"))")
+                    all = judge(d, out, s) && all
+                }
+                all
             }
-            say(
-                out, "revision \(ask(tasks, cli, c, "git", "rev-parse HEAD"))\(dirty)\nhost \(ask(tasks, cli, c, "uname", "-srm"))\nMaelstrom 0.2.4",
-            )
-            run(cli, c, d, out, take chosen)
         },
         _ => {
             say(out, USAGE)
