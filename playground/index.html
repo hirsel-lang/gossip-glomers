@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="data:,">
   <title>Gossip, two ways</title>
   <style>
     * { box-sizing: border-box; margin: 0; }
@@ -43,6 +44,7 @@
     import { mountHirselApp } from './web/host.js';
 
     const status = document.getElementById('status');
+    let ready = false;
     mountHirselApp({
       canvas: document.getElementById('canvas'),
       a11yRoot: document.getElementById('a11y-root'),
@@ -51,8 +53,9 @@
       wasmUrl: './sdk/compute.wasm',
       shaderBaseUrl: './web/shaders',
       fonts: ['./fonts/text.ttf', './fonts/bold.ttf'],
-      onStatus(text) { status.textContent = text; },
+      onStatus(text) { if (!ready) status.textContent = text; },
     }).then(() => {
+      ready = true;
       status.textContent = '';
     }).catch((error) => {
       console.error(error);

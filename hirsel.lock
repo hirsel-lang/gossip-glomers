@@ -131,6 +131,13 @@ pkg_v1.Lock(
             ),
             edges: ["local/maelstrom@0", "std@1"],
         )),
+        ("local/page@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "tools/page",
+            ),
+            edges: ["std@1"],
+        )),
         ("local/playground@0", LockRow(
             kind: Member(
                 version: "0.1.0",

@@ -295,8 +295,8 @@ fn greater(a: f32, b: f32) -> f32 {
     }
 }
 
-fn words(take s: String, size: f32, color: u32) -> El {
-    ui_core.vnode.text_v(take s, [FontSize(size), TextColor(hex(color))])
+fn words(app: App, take s: String, size: f32, color: u32) -> El {
+    ui_core.vnode.text_v(take s, [FontSize(size), TextColor(hex(color)), FontId(app.font)])
 }
 
 fn tagged(app: App, name: String, take s: String, size: f32) -> El {
@@ -307,12 +307,13 @@ fn tagged(app: App, name: String, take s: String, size: f32) -> El {
     )
 }
 
-fn control(name: String, msg: Msg, on: bool) -> El {
+fn control(app: App, name: String, msg: Msg, on: bool) -> El {
     ui_core.vnode.button(
         ui_core.vnode.key_str(name),
         string.from(name),
         [
             FontSize(14.0),
+            FontId(app.font),
             TextColor(hex(
                 if on {
                     CARD
@@ -493,7 +494,7 @@ fn node_view(app: App, lane: u64, i: u64, side: f32, sent: u64) -> El {
                 [],
                 ui_core.vnode.box_v(
                     [Bg(hex(VALUE)), Radius(7.0), PadXY(x: 4.0, y: 1.0), NoPointer],
-                    [words("\(waiting)", 10.0, CARD)],
+                    [words(app, "\(waiting)", 10.0, CARD)],
                 ),
             ),
         )
@@ -656,7 +657,7 @@ fn recent(app: App, lane: u64, many: u64) -> El {
                 mut kids,
                 ui_core.vnode.text_v(
                     "\(history[i].at_ms) ms  \(line)",
-                    [FontSize(12.0), TextColor(hex(QUIET)), NoWrap, Ellipsis],
+                    [FontSize(12.0), TextColor(hex(QUIET)), FontId(app.font), NoWrap, Ellipsis],
                 ),
             )
         }
@@ -667,7 +668,7 @@ fn recent(app: App, lane: u64, many: u64) -> El {
 fn figure(app: App, name: String, take value: String, label: String) -> El {
     ui_core.vnode.col(
         [Gap(1.0), MinW(84.0)],
-        [tagged(app, name, take value, 17.0), words(string.from(label), 12.0, QUIET)],
+        [tagged(app, name, take value, 17.0), words(app, string.from(label), 12.0, QUIET)],
     )
 }
 
@@ -705,7 +706,7 @@ fn lane_view(app: App, lane: u64, side: f32) -> El {
                 [Gap(3.0), H(56.0)],
                 [
                     tagged(app, "title\(lane)", string.from(title), 18.0),
-                    words(string.from(how), 13.0, QUIET),
+                    words(app, string.from(how), 13.0, QUIET),
                 ],
             ),
             picture(app, lane, side),
@@ -727,6 +728,7 @@ fn lane_view(app: App, lane: u64, side: f32) -> El {
                 [
                     ui_core.vnode.named(
                         control(
+                            app,
                             "Drop message",
                             DropIt(key),
                             false,
@@ -734,6 +736,7 @@ fn lane_view(app: App, lane: u64, side: f32) -> El {
                     ),
                     ui_core.vnode.named(
                         control(
+                            app,
                             "Delay it 1 s",
                             DelayIt(key),
                             false,
@@ -855,8 +858,9 @@ fn page(app: App) -> El {
                             [Gap(12.0), Wrap, AlignItems(AlignCenter)],
                             [
                                 tagged(app, "clock", seconds(app.lab.now_ms), 22.0),
-                                words("simulated, seed \(app.lab.seed)", 13.0, QUIET),
+                                words(app, "simulated, seed \(app.lab.seed)", 13.0, QUIET),
                                 words(
+                                    app,
                                     "Click a node to send both sides the next value.",
                                     13.0,
                                     QUIET,
@@ -868,6 +872,7 @@ fn page(app: App) -> El {
                             [Gap(8.0), Wrap],
                             [
                                 control(
+                                    app,
                                     if app.playing {
                                         "Pause"
                                     } else {
@@ -876,14 +881,14 @@ fn page(app: App) -> El {
                                     Play,
                                     true,
                                 ),
-                                control("Back 50 ms", StepBack, false),
-                                control("Next event", StepOn, false),
-                                control(rate, Slower, false),
-                                control("Cut 10 from 15", Split, false),
-                                control("Cut off n0", Isolate, false),
-                                control("Heal", Heal, cut),
-                                control("Replay", Again, false),
-                                control("New seed", Reseed, false),
+                                control(app, "Back 50 ms", StepBack, false),
+                                control(app, "Next event", StepOn, false),
+                                control(app, rate, Slower, false),
+                                control(app, "Cut 10 from 15", Split, false),
+                                control(app, "Cut off n0", Isolate, false),
+                                control(app, "Heal", Heal, cut),
+                                control(app, "Replay", Again, false),
+                                control(app, "New seed", Reseed, false),
                             ],
                         ),
                     ],

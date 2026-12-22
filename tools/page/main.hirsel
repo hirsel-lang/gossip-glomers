@@ -1,0 +1,112 @@
+// Serves the playground on this machine: the page and its fonts from the
+// repository, the compiled app and the browser host from `dist`.
+
+const PORT: u16 = 8790
+
+fn media(name: String) -> String {
+    match std.path.extension(name) {
+        Some(e) if e == "html" => "text/html; charset=utf-8",
+        Some(e) if e == "js" => "application/javascript; charset=utf-8",
+        Some(e) if e == "json" => "application/json",
+        Some(e) if e == "wasm" => "application/wasm",
+        Some(e) if e == "wgsl" => "text/plain; charset=utf-8",
+        Some(e) if e == "ttf" => "font/ttf",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The directory a request's first path segment stands for, and how many
+/// segments that uses.
+fn place(parts: List[String]) -> (String, u64) {
+    if list.is_empty(parts) {
+        return ("playground", 0)
+    }
+    match string.slice(parts[0], 0, string.byte_len(parts[0])) {
+        "sdk" => ("dist/sdk", 1),
+        "web" => ("dist/assets/ui_host_web/web", 1),
+        _ => ("playground", 0),
+    }
+}
+
+fn file(root: Dir, parts: List[String]) -> Result[std.http.Response, std.http.HandlerError] waits {
+    let (base, used) = place(parts)
+    let mut path = string.from(base)
+    for i in used .. list.len(parts) {
+        if parts[i] == ""
+            || std.string.starts_with(parts[i], ".")
+            || std.string.contains(parts[i], "/") {
+            return std.http.response(404, b"", false)
+        }
+        string.push(mut path, "/\(parts[i])")
+    }
+    if list.len(parts) == used {
+        string.push(mut path, "/index.html")
+    }
+    let Ok(Stat(kind: File, size, modified_ns, ..)) = std.dir.stat(root, path) else {
+        return std.http.response(404, b"", false)
+    }
+    let kind = media(path)
+    let mut response = std.http.response_file(
+        200,
+        std.http_writer.FileSpan(root, path: take path, size, modified_ns, offset: 0, length: size),
+    )?
+    std.http.header(mut response, b"Content-Type", std.http.copy_bytes(string.as_bytes(kind)))?
+    std.http.header(mut response, b"Cache-Control", b"no-cache")?
+    Ok(take response)
+}
+
+fn answer(
+    req: std.http.Request,
+    scratch: Region,
+    mut out: std.http.Responder,
+    root: Dir,
+) -> Result[std.http.Outcome, std.http.HandlerError] waits {
+    Ok(Reply(file(root, std.http.segments(req))?))
+}
+
+pub fn main(
+    a: Args,
+    root: Dir,
+    n: Net,
+    c: Clock,
+    tasks: Tasks,
+    out: Stdout,
+    err: Stderr,
+) -> Result[(), Exit] waits {
+    let mut port = PORT
+    if let Some(text) = args.get(a, 0) {
+        let parsed: Result[u16, ParseError] = int.parse(text)
+        let Ok(value) = parsed else {
+            let _ = stdout.write(out, "usage: page [PORT]\n")
+            return Error(Exit(status: 2))
+        }
+        port = value
+    }
+    for built in ["dist/sdk/index.js", "dist/assets/ui_host_web/web/host.js"] {
+        let Ok(_) = std.dir.stat(root, built) else {
+            let _ = stdout.write(out, "\(built) is missing; build the playground first\n")
+            return Error(Exit(status: 1))
+        }
+    }
+    let mut b: std.router.Builder[Dir] = std.router.builder()
+    result.unwrap(std.router.add(mut b, "GET", "/{path...}", std.router.raw(answer)))
+    let routes = result.unwrap(std.router.build(take b))
+    let Ok((take listener, addr)) = host.listen(n, std.net.localhost(port), 16) else {
+        let _ = stdout.write(out, "port \(port) is taken\n")
+        return Error(Exit(status: 1))
+    }
+    let _ = stdout.write(out, "http://127.0.0.1:\(addr.port)/\n")
+    let mut listeners: List[Listener] = list.with_capacity(1)
+    list.push(mut listeners, take listener)
+    let cfg = std.http.defaults()
+    let _ = std.http.serve(
+        Listeners(take listeners, None),
+        c,
+        tasks,
+        err,
+        take cfg,
+        take routes,
+        root,
+    )
+    Ok(())
+}
