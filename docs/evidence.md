@@ -8,9 +8,10 @@ All 14 stages pass the external Maelstrom 0.2.4 checker, including both runs of 
 | --- | --- | --- | --- |
 | Stages 1 to 6b | `7717f9a3df` | A shared 32-thread workstation under heavy load | 21 |
 | 6b-partition, 6c, the extra partition runs, the weak protocols | `7717f9a3df` | A shared build server, AMD EPYC 7401P | 25 |
-| Timing of 3d, 3e, 5b and 5c | `8550752e26` | A machine reserved for the run, Intel i9-13900 | 21 |
+| Timing of 3d and 3e | `7717f9a3df` | A machine reserved for the run, Intel i9-13900 | 21 |
+| Timing of 5b and 5c | `8550752e26` | The same reserved machine | 21 |
 
-The nodes were built in release mode with Hirsel `e09c93aa9e`. The two node revisions differ in one file, `broadcast.hirsel`. The change only acts after a message has gone unanswered for its whole deadline.
+The nodes were built in release mode with Hirsel `e09c93aa9e`. The two node revisions differ in one file, `broadcast.hirsel`, which 5b and 5c do not use.
 
 The two shared machines were busy with other work. Their runs show what is correct, not what is fast. Only the reserved machine is used for latency.
 
@@ -46,10 +47,10 @@ Three runs each on the reserved machine, in changing order. Every value of the t
 
 | Stage | Limit | Messages per operation | Median stable latency | Maximum |
 | --- | --- | --- | --- | --- |
-| 3d | < 30, < 400 ms, < 600 ms | 24.79, 23.13, 23.40 | 178, 180, 176 ms | 203, 201, 208 ms |
-| 3e | < 20, < 1 s, < 2 s | 2.44, 2.53, 2.49 | 435, 418, 411 ms | 605, 616, 600 ms |
+| 3d | < 30, < 400 ms, < 600 ms | 23.98, 24.14, 23.64 | 178, 176, 177 ms | 200, 207, 200 ms |
+| 3e | < 20, < 1 s, < 2 s | 2.34, 2.52, 2.44 | 432, 419, 431 ms | 642, 617, 636 ms |
 
-Stable latency is the time from a value's confirmation until every node shows it. Confirmation itself took a median of 33 to 42 ms in 3d and 1 ms in 3e. In 3d the hub writes 24 messages for every value before it gets to the next request.
+Stable latency is the time from a value's confirmation until every node shows it. Confirmation itself took a median of 38 to 46 ms in 3d and 1 ms in 3e. In 3d the hub writes 24 messages for every value before it gets to the next request.
 
 ### 5b against 5c
 
