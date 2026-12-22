@@ -1,0 +1,92 @@
+// Runs one seeded campaign from the laws and prints everything that happened.
+// The same seed prints the same history.
+
+const USAGE: String =
+    "usage: replay FAMILY SEED\nfamilies: broadcast-once broadcast broadcast-fast broadcast-batched counter counter-shared log-local log-slots log-owners txn-each txn-final\n"
+
+fn campaign(family: String, seed: u64) -> Option[laws.client.Report] {
+    if family == "broadcast-once" {
+        Some(laws.broadcast.campaign(seed, 5, glomers.broadcast.ONCE))
+    } else if family == "broadcast" {
+        Some(laws.broadcast.campaign(seed, 5, glomers.broadcast.REPAIRED))
+    } else if family == "broadcast-fast" {
+        Some(laws.broadcast.campaign(seed, 25, glomers.broadcast.FAST))
+    } else if family == "broadcast-batched" {
+        Some(laws.broadcast.campaign(seed, 25, glomers.broadcast.BATCHED))
+    } else if family == "counter" {
+        Some(laws.counter.campaign(seed, Owned))
+    } else if family == "counter-shared" {
+        Some(laws.counter.campaign(seed, Shared))
+    } else if family == "log-local" {
+        Some(laws.log.campaign(seed, Local))
+    } else if family == "log-slots" {
+        Some(laws.log.campaign(seed, Slots))
+    } else if family == "log-owners" {
+        Some(laws.log.campaign(seed, Owners))
+    } else if family == "txn-each" {
+        Some(laws.txn.campaign(seed, EachWrite))
+    } else if family == "txn-final" {
+        Some(laws.txn.campaign(seed, FinalWrites))
+    } else {
+        None
+    }
+}
+
+fn describe(what: maelstrom_sim.cluster.Happening) -> String {
+    match what {
+        Sent(id, from, to, line) => "#\(id) \(from) -> \(to) \(line)",
+        Arrived(id) => "#\(id) arrived",
+        Lost(id, why) => {
+            let reason = match why {
+                Partitioned => "the network was cut",
+                Unlucky => "the network lost it",
+                Dropped => "it was dropped by hand",
+            }
+            "#\(id) lost: \(reason)"
+        },
+        Woken(node) => "n\(node) woke",
+        Divided(side) => {
+            let mut left = ""
+            let mut right = ""
+            for i in 0 .. list.len(side) {
+                if side[i] {
+                    string.push(mut left, " n\(i)")
+                } else {
+                    string.push(mut right, " n\(i)")
+                }
+            }
+            "network cut:\(left) |\(right)"
+        },
+        Healed => "network healed",
+    }
+}
+
+pub fn main(a: Args, out: Stdout, _tasks: Tasks) -> Result[(), Exit] waits {
+    let (Some(family), Some(text)) = (args.get(a, 0), args.get(a, 1)) else {
+        let _ = stdout.write(out, USAGE)
+        return Error(Exit(status: 2))
+    }
+    let parsed: Result[u64, ParseError] = int.parse(text)
+    let Ok(seed) = parsed else {
+        let _ = stdout.write(out, USAGE)
+        return Error(Exit(status: 2))
+    }
+    let Some(report) = campaign(family, seed) else {
+        let _ = stdout.write(out, USAGE)
+        return Error(Exit(status: 2))
+    }
+    for e in report.history {
+        let _ = stdout.write(out, "\(e.at_ms) ms  \(describe(e.what))\n")
+    }
+    for p in report.problems {
+        let _ = stdout.write(out, "PROBLEM \(p)\n")
+    }
+    let _ = stdout.write(
+        out, "\(family) seed \(seed): \(list.len(report.history)) events, \(list.len(report.problems)) problems\n",
+    )
+    if list.is_empty(report.problems) {
+        Ok(())
+    } else {
+        Error(Exit(status: 1))
+    }
+}

@@ -1,0 +1,155 @@
+/// What Maelstrom's `results.edn` says about a run.
+pub type Verdict {
+    /// `true`, `false` or `:unknown`.
+    valid: String,
+    ok: u64,
+    failed: u64,
+    /// Operations whose outcome the client never learned.
+    unknown: u64,
+    availability: String,
+    /// Messages between servers per operation, in hundredths.
+    messages: u64,
+    median_ms: Option[u64],
+    max_ms: Option[u64]
+}
+
+// The token after `key`, searching from byte `from`.
+fn token(s: String, key: String, from: u64) -> Option[String] {
+    let text = string.as_bytes(s)
+    let at = std.string.find(s, from, key)? + string.byte_len(key)
+    let mut lo = at
+    while lo < list.len(text) && (text[lo] == b' ' || text[lo] == b'\n') {
+        lo += 1
+    }
+    let mut hi = lo
+    while hi < list.len(text)
+        && !(text[hi] == b' ' || text[hi] == b'\n' || text[hi] == b',' || text[hi] == b'}') {
+        hi += 1
+    }
+    Some(string.from(string.slice(s, lo, hi)))
+}
+
+fn whole(s: String) -> u64 {
+    let parsed: Result[u64, ParseError] = int.parse(s)
+    result.unwrap_or(parsed, 0)
+}
+
+fn count(s: String, key: String) -> u64 {
+    whole(option.unwrap_or(token(s, key, 0), "0"))
+}
+
+// `23.592745` as 2359.
+fn hundredths(s: String) -> u64 {
+    let Some(dot) = std.string.find(s, 0, ".") else {
+        return whole(s) * 100
+    }
+    let digits = "\(string.slice(s, dot + 1, string.byte_len(s)))00"
+    whole(string.slice(s, 0, dot)) * 100 + whole(string.slice(digits, 0, 2))
+}
+
+fn stable(s: String, quantile: String) -> Option[u64] {
+    let at = std.string.find(s, 0, ":stable-latencies")?
+    let end = std.string.find(s, at, "}")?
+    let open = std.string.find(s, at, "{")? + 1
+    let entries = string.slice(s, open, end)
+    let mut from = 0u64
+    while let Some((entry, next)) = std.string.next_split(entries, from, ",") {
+        from = next
+        let (name, value) = std.string.split_once(std.string.trim(entry), " ")?
+        if name == quantile {
+            return Some(whole(value))
+        }
+    }
+    None
+}
+
+pub fn read(s: String) -> Verdict {
+    let net = option.unwrap_or(std.string.find(s, 0, ":net"), 0)
+    let servers = option.unwrap_or(std.string.find(s, net, ":servers"), net)
+    // The last `:valid?` is the whole run's.
+    let mut last = 0u64
+    while let Some(at) = std.string.find(s, last, ":valid?") {
+        last = at + 1
+    }
+    Verdict(
+        valid: option.unwrap_or(token(s, ":valid?", int.saturating_sub(last, 1)), ":missing"),
+        ok: count(s, ":ok-count"),
+        failed: count(s, ":fail-count"),
+        unknown: count(s, ":info-count"),
+        availability: option.unwrap_or(token(s, ":ok-fraction", 0), "unknown"),
+        messages: hundredths(option.unwrap_or(token(s, ":msgs-per-op", servers), "0")),
+        median_ms: stable(s, "0.5"),
+        max_ms: stable(s, "1"),
+    )
+}
+
+/// Why a run does not meet its stage, or nothing.
+pub fn shortfall(s: plan.Stage, v: Verdict, partitions: u64) -> Option[String] {
+    if s.broken {
+        return if v.valid == "false" {
+            None
+        } else {
+            Some("the checker accepted a protocol that should fail")
+        }
+    }
+    if v.valid != "true" {
+        return Some("the checker says \(v.valid)")
+    }
+    if std.string.contains(s.args, "--nemesis partition") && partitions == 0 {
+        return Some("no partition happened")
+    }
+    if let Some(l) = s.limits {
+        let (Some(median), Some(max)) = (v.median_ms, v.max_ms) else {
+            return Some("no stable latencies")
+        }
+        if v.messages >= l.messages * 100 || median >= l.median_ms || max >= l.max_ms {
+            return Some("over the stage's limits")
+        }
+    }
+    None
+}
+
+const SAMPLE: String =
+    "{:stats {:valid? true,\n :count 1709,\n :ok-count 1700,\n :fail-count 4,\n :info-count 5,\n :by-f {:read {:valid? true, :ok-count 9}}},\n :availability {:valid? true, :ok-fraction 0.99},\n :net {:all {:send-count 9, :msgs-per-op 45.651258},\n  :clients {:send-count 3518},\n  :servers {:send-count 40320,\n   :msg-count 40320,\n   :msgs-per-op 29.092745},\n  :valid? true},\n :workload {:stable-latencies {0 0,\n   0.5 176,\n   0.95 198,\n   1 599},\n  :valid? true},\n :valid? true}\n"
+
+/// The stage's limits are on traffic between servers, and on stable latency.
+/// The run's own verdict comes after everyone else's.
+@test
+fn a_run_is_judged_by_the_right_numbers() -> Result[(), ()] {
+    let stages = plan.stages()
+    let d = stages[
+        option.unwrap(list.position(
+            stages,
+            fn(s) {
+                s.id == "3d"
+            },
+        ))
+    ]
+    let v = read(SAMPLE)
+    assert(v.ok == 1700 && v.failed == 4 && v.unknown == 5)
+    assert(v.messages == 2909 && v.median_ms == Some(176) && v.max_ms == Some(599))
+    assert(option.is_none(shortfall(d, v, 0)))
+    for (
+        from,
+        to,
+    ) in [
+        ("29.092745", "30.0"),
+        ("1 599", "1 600"),
+        ("0.5 176", "0.5 400"),
+        (" :valid? true}\n", " :valid? :unknown}\n"),
+    ] {
+        let mut changed = ""
+        std.string.push_replaced(mut changed, SAMPLE, from, to)
+        assert(option.is_some(shortfall(d, read(changed), 0)))
+    }
+    let c = stages[
+        option.unwrap(list.position(
+            stages,
+            fn(s) {
+                s.id == "3c"
+            },
+        ))
+    ]
+    assert(option.is_some(shortfall(c, v, 0)) && option.is_none(shortfall(c, v, 1)))
+    Ok(())
+}

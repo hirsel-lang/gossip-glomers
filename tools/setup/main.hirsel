@@ -1,0 +1,56 @@
+// Writes the launch policy the stage runner needs. Policies hold absolute
+// paths, so this one belongs to the machine and stays out of Git.
+
+const STAGES: String =
+    "1 2 3a 3b 3c 3d 3e 4 5a 5b 5c 6a 6b 6b-partition 6c 3d-partition 3e-partition 5c-partition 3c-once 5b-local 6c-each"
+
+fn required(e: Env, name: String) -> Result[String, String] {
+    match env.get(e, name) {
+        Ok(Some(value)) if !string.is_empty(value) => Ok(string.from(value)),
+        _ => Error("set \(name)"),
+    }
+}
+
+fn quoted(s: String) -> String {
+    let mut out = ""
+    std.json.push_quoted(mut out, s)
+    out
+}
+
+fn setup(e: Env, d: Dir) -> Result[(), String] waits {
+    let root = required(e, "PWD")?
+    let jar = "\(required(e, "MAELSTROM")?)/lib/maelstrom.jar"
+    let hirsel = required(e, "HIRSEL")?
+    let java = result.unwrap_or(required(e, "JAVA"), "/usr/bin/java")
+    let path = required(e, "PATH")?
+    let home = required(e, "HOME")?
+    let cache = result.unwrap_or(required(e, "HIRSEL_CACHE_DIR"), "\(home)/.cache/hirsel")
+    let _bin = std.dir.create_dir_all(d, ".bin") ?=> |_| "cannot make .bin"
+    let mut dirs = ""
+    let mut at_byte = 0u64
+    while let Some((stage, next)) = std.string.next_split(STAGES, at_byte, " ") {
+        at_byte = next
+        let _run = std.dir.create_dir_all(d, ".runs/\(stage)") ?=> |_| "cannot make .runs/\(stage)"
+        let at = "\(root)/.runs/\(stage)"
+        string.push(mut dirs, "(\(quoted(stage)), \(quoted(at))), ")
+    }
+    let here = "dirs: [(\"root\", \(quoted(root)))]"
+    let policy = "exec_v1.Policy(profiles: [\n    (\"java\", Profile(image: \(quoted(java)), argv0: \"java\", args: [[Lit(\"-Djava.awt.headless=true\"), Lit(\"-jar\"), Lit(\(quoted(jar))), Lit(\"test\"), Rest]], env: [(\"PATH\", Fixed(\(quoted(path)))), (\"HOME\", Fixed(\(quoted(home))))], dirs: [\(dirs)])),\n    (\"hirsel\", Profile(image: \(quoted(hirsel)), argv0: \"hirsel\", args: [[Lit(\"build\"), Lit(\"--release\"), Any, Lit(\"-o\"), Any], [Lit(\"sdk\"), Lit(\"ts\"), Lit(\"playground\"), Rest], [Lit(\"assets\"), Lit(\"export\"), Lit(\"playground\"), Rest]], env: [(\"PATH\", Fixed(\(quoted(path)))), (\"HOME\", Fixed(\(quoted(home)))), (\"HIRSEL_CACHE_DIR\", Fixed(\(quoted(cache))))], \(here))),\n    (\"git\", Profile(image: \"/usr/bin/git\", argv0: \"git\", args: [[Lit(\"rev-parse\"), Lit(\"HEAD\")], [Lit(\"status\"), Lit(\"--porcelain\"), Lit(\"--untracked-files=no\")]], env: [(\"HOME\", Fixed(\(quoted(home))))], \(here))),\n    (\"uname\", Profile(image: \"/usr/bin/uname\", argv0: \"uname\", args: [[Lit(\"-srm\")]], env: [], \(here))),\n])\n"
+    std.file.write(d, ".bin/exec.hdata", string.as_bytes(policy))
+        ?=> |_| "cannot write .bin/exec.hdata"
+    std.file.write(d, ".bin/jar", string.as_bytes(jar)) ?=> |_| "cannot write .bin/jar"
+    Ok(())
+}
+
+pub fn main(e: Env, d: Dir, out: Stdout) -> Result[(), Exit] waits {
+    match setup(e, d) {
+        Ok(_) => {
+            let _ = stdout.write(out, "wrote .bin/exec.hdata\n")
+            Ok(())
+        },
+        Error(why) => {
+            let _ = stdout.write(out, "\(why)\n")
+            Error(Exit(status: 1))
+        },
+    }
+}

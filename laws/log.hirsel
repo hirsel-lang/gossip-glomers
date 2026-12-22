@@ -1,4 +1,4 @@
-type Strategy: plain + key + send = Local | Slots | Owners
+pub type Strategy: plain + key + send = Local | Slots | Owners
 
 type Sent {
     key: String,

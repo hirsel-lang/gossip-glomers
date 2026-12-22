@@ -1,0 +1,325 @@
+// Runs stages against the external Maelstrom checker and judges each one.
+
+const USAGE: String = "usage: stages list | build | run STAGE... | run all\n"
+
+const AT_ONCE: u64 = 3
+
+const NODES: String =
+    "echo broadcast_once broadcast broadcast_fast broadcast_batched unique_ids counter log_local log_slots log_owners txn_each txn_final"
+
+const REPORT_MAX: u64 = 67108864
+
+fn say(out: Stdout, line: String) waits {
+    let _ = stdout.write(out, "\(line)\n")
+}
+
+fn every() -> List[plan.Stage] {
+    let mut all = plan.stages()
+    for s in plan.faulted() {
+        list.push(mut all, clone(s))
+    }
+    for s in plan.counterexamples() {
+        list.push(mut all, clone(s))
+    }
+    all
+}
+
+fn words(s: String) -> List[Bytes] {
+    let mut out: List[Bytes] = list.new()
+    let mut at = 0u64
+    while let Some((word, next)) = std.string.next_split(s, at, " ") {
+        at = next
+        list.push(mut out, clone(string.as_bytes(word)))
+    }
+    out
+}
+
+fn launch(program: String, take args: List[Bytes], dir: String, stdout: Stdio) -> Launch {
+    Launch(
+        program: string.from(program),
+        args,
+        env: [],
+        dir: string.from(dir),
+        path: "",
+        io: Streams(stdin: Discard, stdout, stderr: stdout),
+    )
+}
+
+fn clean(t: Termination) -> bool {
+    match t {
+        Exited(0) => true,
+        _ => false,
+    }
+}
+
+/// What a short command printed, or why it could not be learned.
+fn ask(tasks: Tasks, cli: Exec, c: Clock, program: String, args: String) -> String waits {
+    let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 20000))
+    match std.exec.output(
+        tasks,
+        cli,
+        launch(program, words(args), "root", Piped),
+        bytes 65536,
+        bytes 65536,
+        until,
+    ) {
+        Ok(o) => if clean(o.termination) {
+            string.from(std.string.trim(string.lossy_utf8(o.stdout.data)))
+        } else {
+            "unknown"
+        },
+        Error(_) => "unknown",
+    }
+}
+
+fn building(node: String, io: Stdio) -> Launch {
+    launch("hirsel", words("build --release nodes/\(node) -o .bin/\(node)"), "root", io)
+}
+
+/// Builds the nodes a few at a time. One that fails is built again alone, for its message.
+fn build(tasks: Tasks, cli: Exec, c: Clock, out: Stdout) -> bool waits {
+    let mut good = true
+    let mut at = 0u64
+    let mut more = true
+    while more {
+        let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 900000))
+        let mut wave: List[(String, Result[Spawned, ExecError])] = list.new()
+        while more && list.len(wave) < AT_ONCE {
+            match std.string.next_split(NODES, at, " ") {
+                Some((node, next)) => {
+                    at = next
+                    list.push(
+                        mut wave,
+                        (string.from(node), exec.spawn(cli, building(node, Discard))),
+                    )
+                },
+                None => {
+                    more = false
+                },
+            }
+        }
+        while let Some((take node, take spawned)) = list.pop(mut wave) {
+            let built = match take spawned {
+                Ok(Spawned(take p, _, _, _)) => {
+                    let mut proc = take p
+                    match exec.wait(mut proc, until) {
+                        Ok(t) => clean(t),
+                        Error(_) => false,
+                    }
+                },
+                Error(_) => false,
+            }
+            if built {
+                say(out, "built \(node)")
+                continue
+            }
+            good = false
+            match std.exec.output(
+                tasks,
+                cli,
+                building(node, Piped),
+                bytes 65536,
+                bytes 65536,
+                until,
+            ) {
+                Ok(o) => say(out, "could not build \(node):\n\(string.lossy_utf8(o.stderr.data))"),
+                Error(_) => say(out, "could not start the build of \(node)"),
+            }
+        }
+    }
+    good
+}
+
+type Run {
+    stage: plan.Stage,
+    child: Result[Proc, ExecError]
+}
+
+fn start(cli: Exec, jar: String, take s: plan.Stage) -> Run waits {
+    let mut args = words(
+        "-Djava.awt.headless=true -jar \(jar) test -w \(s.workload) --bin ../../.bin/\(s.node) \(s.args)",
+    )
+    let l = launch("java", take args, s.id, Discard)
+    let child = match exec.spawn(cli, l) {
+        Ok(Spawned(take p, _, _, _)) => Ok(take p),
+        Error(e) => Error(e),
+    }
+    Run(stage: take s, child: take child)
+}
+
+/// The newest run Maelstrom stored for a workload; its names sort by time.
+fn newest(d: Dir, at: String) -> Option[String] waits {
+    let mut found: List[std.dir.Entry] = list.new()
+    let _listed = result.ok(std.dir.list(d, mut found, Some(clone(at))))?
+    let mut best: Option[String] = None
+    for e in found {
+        if std.string.starts_with(e.name, "2") {
+            best = Some(clone(e.name))
+        }
+    }
+    best
+}
+
+fn count(s: String, pat: String) -> u64 {
+    let mut n = 0u64
+    let mut at = 0u64
+    while let Some(i) = std.string.find(s, at, pat) {
+        n += 1
+        at = i + string.byte_len(pat)
+    }
+    n
+}
+
+fn millis(v: Option[u64]) -> String {
+    match v {
+        Some(ms) => "\(ms) ms",
+        None => "-",
+    }
+}
+
+/// Judges a finished run and says so. Whether it met its stage.
+fn judge(d: Dir, out: Stdout, s: plan.Stage) -> bool waits {
+    let base = ".runs/\(s.id)/store/\(s.workload)"
+    let Some(run) = newest(d, base) else {
+        say(out, "MISSING  \(s.id): Maelstrom stored no run")
+        return false
+    }
+    let mut raw: Bytes = list.new()
+    let _ = std.file.read_bounded(d, mut raw, "\(base)/\(run)/results.edn", REPORT_MAX)
+    if list.is_empty(raw) {
+        say(out, "MISSING  \(s.id): \(base)/\(run) has no results")
+        return false
+    }
+    let v = verdict.read(string.lossy_utf8(raw))
+    let mut history: Bytes = list.new()
+    let _ = std.file.read_bounded(d, mut history, "\(base)/\(run)/history.txt", REPORT_MAX)
+    let partitions = count(string.lossy_utf8(history), ":start-partition\t[:isolated")
+    let problem = verdict.shortfall(s, v, partitions)
+    let word = match problem {
+        None => if s.broken {
+            "REJECTED"
+        } else {
+            "PASS    "
+        },
+        Some(_) => "FAIL    ",
+    }
+    let mut messages = "\(v.messages / 100)."
+    std.string.push_uint(mut messages, v.messages % 100, 10, 2, '0')
+    say(
+        out, "\(word) \(s.id): valid \(v.valid), ok \(v.ok), failed \(v.failed), unknown \(v.unknown), availability \(v.availability), server msgs/op \(messages), stable latency median \(millis(v.median_ms)) max \(millis(v.max_ms)), partitions \(partitions)",
+    )
+    if let Some(why) = problem {
+        say(out, "         \(why); see \(base)/\(run)")
+    }
+    option.is_none(problem)
+}
+
+/// Whether `s` may run beside the stages in `wave`. A stage with limits runs
+/// alone, so nothing else here disturbs its latency.
+fn joins(wave: List[Run], s: plan.Stage) -> bool {
+    if list.is_empty(wave) {
+        return true
+    }
+    list.len(wave) < AT_ONCE
+        && option.is_none(s.limits)
+        && list.all(
+            wave,
+            fn(r) {
+                option.is_none(r.stage.limits) && r.stage.id != s.id
+            },
+        )
+}
+
+fn run(cli: Exec, c: Clock, d: Dir, out: Stdout, take stages: List[plan.Stage]) -> bool waits {
+    let mut jar = ""
+    if let Error(_) = std.file.read_string(d, mut jar, ".bin/jar") {
+        say(out, "run tools/setup first")
+        return false
+    }
+    let mut waiting = take stages
+    list.reverse(mut waiting)
+    let mut good = true
+    while !list.is_empty(waiting) {
+        let mut wave: List[Run] = list.new()
+        while !list.is_empty(waiting) && joins(wave, waiting[list.len(waiting) - 1]) {
+            let s = option.unwrap(list.pop(mut waiting))
+            list.push(mut wave, start(cli, jar, take s))
+        }
+        let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 240000))
+        while let Some(take r) = list.pop(mut wave) {
+            let Run(stage, take child) = take r
+            let ended: Result[Termination, ExecError] = match take child {
+                Ok(take p) => {
+                    let mut proc = take p
+                    exec.wait(mut proc, until)
+                },
+                Error(e) => Error(e),
+            }
+            match ended {
+                Ok(_) => {
+                    good = judge(d, out, stage) && good
+                },
+                Error(e) => {
+                    let why = match e {
+                        Denied => "the launch policy refused it",
+                        TimedOut => "it ran out of time",
+                        Aborted => "it was stopped",
+                        Other(code) => "system error \(code)",
+                    }
+                    say(out, "MISSING  \(stage.id): Maelstrom did not finish: \(why)")
+                    good = false
+                },
+            }
+        }
+    }
+    good
+}
+
+pub fn main(
+    a: Args,
+    out: Stdout,
+    c: Clock,
+    d: Dir,
+    tasks: Tasks,
+    cli: Exec,
+) -> Result[(), Exit] waits {
+    let good = match args.get(a, 0) {
+        Some(command) if command == "list" => {
+            for s in every() {
+                say(out, "\(s.id)\t\(s.node)\t-w \(s.workload) \(s.args)")
+            }
+            true
+        },
+        Some(command) if command == "build" => build(tasks, cli, c, out),
+        Some(command) if command == "run" && args.len(a) > 1 => {
+            let mut chosen: List[plan.Stage] = list.new()
+            for i in 1u64 .. args.len(a) {
+                let id = option.unwrap(args.get(a, i))
+                for s in every() {
+                    if id == "all" || s.id == id {
+                        list.push(mut chosen, clone(s))
+                    }
+                }
+            }
+            let changed = ask(tasks, cli, c, "git", "status --porcelain --untracked-files=no")
+            let dirty = if string.is_empty(changed) {
+                ""
+            } else {
+                " with uncommitted changes"
+            }
+            say(
+                out, "revision \(ask(tasks, cli, c, "git", "rev-parse HEAD"))\(dirty)\nhost \(ask(tasks, cli, c, "uname", "-srm"))\nMaelstrom 0.2.4",
+            )
+            run(cli, c, d, out, take chosen)
+        },
+        _ => {
+            say(out, USAGE)
+            false
+        },
+    }
+    if good {
+        Ok(())
+    } else {
+        Error(Exit(status: 1))
+    }
+}

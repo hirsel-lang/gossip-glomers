@@ -1,0 +1,126 @@
+/// Limits on messages between servers per operation, and on the median and
+/// maximum stable latency in milliseconds.
+pub type Limits: plain {
+    messages: u64,
+    median_ms: u64,
+    max_ms: u64
+}
+
+pub type Stage {
+    id: String,
+    node: String,
+    workload: String,
+    args: String,
+    limits: Option[Limits],
+    /// The protocol is too weak for the workload, so the checker must reject it.
+    broken: bool
+}
+
+fn stage(id: String, node: String, workload: String, args: String) -> Stage {
+    Stage(
+        id: string.from(id),
+        node: string.from(node),
+        workload: string.from(workload),
+        args: string.from(args),
+        limits: None,
+        broken: false,
+    )
+}
+
+fn within(take s: Stage, messages: u64, median_ms: u64, max_ms: u64) -> Stage {
+    let mut out = take s
+    out.limits = Some(Limits(messages, median_ms, max_ms))
+    out
+}
+
+fn broken(take s: Stage) -> Stage {
+    let mut out = take s
+    out.broken = true
+    out
+}
+
+const WIDE: String = "--node-count 25 --time-limit 20 --rate 100 --latency 100"
+
+const KAFKA: String = "--concurrency 2n --time-limit 20 --rate 1000"
+
+const TXN: String = "--time-limit 20 --rate 1000 --concurrency 2n --availability total"
+
+/// The original stages in order.
+pub fn stages() -> List[Stage] {
+    [
+        stage("1", "echo", "echo", "--node-count 1 --time-limit 10"),
+        stage(
+            "2",
+            "unique_ids",
+            "unique-ids",
+            "--node-count 3 --time-limit 30 --rate 1000 --availability total --nemesis partition",
+        ),
+        stage("3a", "broadcast", "broadcast", "--node-count 1 --time-limit 20 --rate 10"),
+        stage("3b", "broadcast", "broadcast", "--node-count 5 --time-limit 20 --rate 10"),
+        stage(
+            "3c",
+            "broadcast",
+            "broadcast",
+            "--node-count 5 --time-limit 20 --rate 10 --nemesis partition",
+        ),
+        within(stage("3d", "broadcast_fast", "broadcast", WIDE), 30, 400, 600),
+        within(stage("3e", "broadcast_batched", "broadcast", WIDE), 20, 1000, 2000),
+        stage(
+            "4",
+            "counter",
+            "g-counter",
+            "--node-count 3 --rate 100 --time-limit 20 --nemesis partition",
+        ),
+        stage("5a", "log_local", "kafka", "--node-count 1 \(KAFKA)"),
+        stage("5b", "log_slots", "kafka", "--node-count 2 \(KAFKA)"),
+        stage("5c", "log_owners", "kafka", "--node-count 2 \(KAFKA)"),
+        stage(
+            "6a",
+            "txn_final",
+            "txn-rw-register", "--node-count 1 \(TXN) --consistency-models read-uncommitted",
+        ),
+        stage(
+            "6b",
+            "txn_each",
+            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-uncommitted",
+        ),
+        stage(
+            "6b-partition",
+            "txn_each",
+            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-uncommitted --nemesis partition",
+        ),
+        stage(
+            "6c",
+            "txn_final",
+            "txn-rw-register", "--node-count 2 \(TXN) --consistency-models read-committed --nemesis partition",
+        ),
+    ]
+}
+
+/// The efficient protocols on a network that also partitions.
+pub fn faulted() -> List[Stage] {
+    [
+        stage("3d-partition", "broadcast_fast", "broadcast", "\(WIDE) --nemesis partition"),
+        stage("3e-partition", "broadcast_batched", "broadcast", "\(WIDE) --nemesis partition"),
+        stage("5c-partition", "log_owners", "kafka", "--node-count 2 \(KAFKA) --nemesis partition"),
+    ]
+}
+
+/// Protocols that are too weak, to show that the checker notices.
+pub fn counterexamples() -> List[Stage] {
+    [
+        broken(stage(
+            "3c-once",
+            "broadcast_once",
+            "broadcast",
+            "--node-count 5 --topology line --time-limit 20 --rate 10 --nemesis partition --nemesis-interval 5",
+        )),
+        broken(stage("5b-local", "log_local", "kafka", "--node-count 2 \(KAFKA)")),
+        broken(stage(
+            "6c-each",
+            "txn_each",
+            "txn-rw-register",
+            "--node-count 2 --time-limit 20 --rate 100 --concurrency 4n --latency 5 --key-count 2 --consistency-models read-committed",
+        )),
+    ]
+}

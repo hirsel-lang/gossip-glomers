@@ -1,0 +1,15 @@
+pub fn main(
+    input: Stdin,
+    output: Stdout,
+    errors: Stderr,
+    c: Clock,
+) -> Result[(), maelstrom_stdio.Error] waits {
+    maelstrom_stdio.run(
+        input,
+        output,
+        errors,
+        c,
+        glomers.broadcast.program(),
+        glomers.broadcast.new(glomers.broadcast.ONCE),
+    )
+}

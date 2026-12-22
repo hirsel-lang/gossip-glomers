@@ -54,6 +54,13 @@ pkg_v1.Lock(
             ),
             edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
         )),
+        ("local/broadcast_once@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "nodes/broadcast_once",
+            ),
+            edges: ["local/glomers@0", "local/maelstrom_stdio@0", "std@1"],
+        )),
         ("local/counter@0", LockRow(
             kind: Member(
                 version: "0.1.0",
@@ -130,6 +137,27 @@ pkg_v1.Lock(
                 dir: "playground",
             ),
             edges: ["hirsel.ai/ui_core@0", "hirsel.ai/ui_host_web@0", "hirsel.ai/ui_text@0", "local/glomers@0", "local/maelstrom_sim@0", "std@1"],
+        )),
+        ("local/replay@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "tools/replay",
+            ),
+            edges: ["local/glomers@0", "local/glomers_laws@0", "local/maelstrom_sim@0", "std@1"],
+        )),
+        ("local/setup@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "tools/setup",
+            ),
+            edges: ["std@1"],
+        )),
+        ("local/stages@0", LockRow(
+            kind: Member(
+                version: "0.1.0",
+                dir: "tools/stages",
+            ),
+            edges: ["std@1"],
         )),
         ("local/txn_each@0", LockRow(
             kind: Member(
