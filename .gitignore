@@ -2,3 +2,4 @@
 .hirsel-debug/
 dist/
 .runs/
+.lake/

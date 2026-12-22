@@ -1,0 +1,15 @@
+name = "glomers-proofs"
+defaultTargets = ["VersionProofs"]
+leanOptions = { warningAsError = true }
+
+[[lean_lib]]
+name = "Hirsel"
+
+[[lean_lib]]
+name = "Store"
+
+[[lean_lib]]
+name = "Version"
+
+[[lean_lib]]
+name = "VersionProofs"

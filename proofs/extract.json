@@ -1,0 +1,11 @@
+{
+  "core": {"name": "core", "version": "1"},
+  "packages": [
+    {"package": {"name": "core", "version": "1"}, "sources": [], "dependencies": []},
+    {
+      "package": {"name": "glomers", "version": "0"},
+      "sources": [{"file": "../packages/glomers/version.hirsel", "modules": ["version"], "signatures": false}],
+      "dependencies": [{"name": "core", "version": "1"}]
+    }
+  ]
+}
