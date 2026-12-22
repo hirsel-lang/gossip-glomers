@@ -6,4 +6,4 @@ This is an independent Hirsel implementation. It uses [Maelstrom](https://github
 
 The aim is to run the same protocol as a real Maelstrom node and in a deterministic Hirsel simulation. When a message gets lost, you should be able to replay the decisions that followed and see which property held or failed.
 
-Work is underway. No challenge results have been claimed yet.
+The [implementation and verification plan](SPEC.md) covers all 14 stages. Work is underway. No challenge results have been claimed yet.
