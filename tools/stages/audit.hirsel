@@ -92,7 +92,7 @@ fn broadcast(h: history.History, nodes: u64, mut out: Findings) {
         let half = waits[list.len(waits) / 2] / 1000000
         say(
             mut out
-                .notes, "\(list.len(confirmed)) values on all \(nodes) nodes at the end, acknowledged after a median of \(half) ms",
+                .notes, "\(list.len(confirmed)) acknowledged values, confirmed after a median of \(half) ms",
         )
     }
 }
@@ -121,7 +121,7 @@ fn counter(h: history.History, nodes: u64, mut out: Findings) {
     for take p in checks.counter.finals(certain, possible, nodes, last) {
         say(mut out.problems, take p)
     }
-    say(mut out.notes, "all \(nodes) nodes end at \(certain)")
+    say(mut out.notes, "the confirmed additions make \(certain)")
 }
 
 fn accesses(e: edn.Edn) -> List[checks.txn.Access] {
@@ -163,9 +163,9 @@ fn transactions(h: history.History, read_committed: bool, results: String, mut o
     say(
         mut out.notes,
         if read_committed {
-            "\(list.len(txns)) transactions read their own writes and only final ones of others"
+            "\(list.len(txns)) transactions checked for reads of aborted, replaced or circular writes"
         } else {
-            "\(list.len(txns)) transactions read their own writes"
+            "\(list.len(txns)) transactions checked for reading their own writes"
         },
     )
     if hidden_timeout(results) {
