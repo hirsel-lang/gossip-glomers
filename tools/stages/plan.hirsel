@@ -53,8 +53,8 @@ const WIDE: String = "--node-count 25 --time-limit 20 --rate 100 --latency 100"
 const KAFKA: String = "--concurrency 2n --time-limit 20 --rate 1000"
 
 // Half of the ways Maelstrom partitions two or three nodes separate nobody, so
-// these runs partition more often than every ten seconds.
-const CUT: String = "--nemesis partition --nemesis-interval 3"
+// these runs partition every second instead of every ten.
+const CUT: String = "--nemesis partition --nemesis-interval 1"
 
 const TXN: String = "--time-limit 20 --rate 1000 --concurrency 2n --availability total"
 

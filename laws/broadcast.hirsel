@@ -93,6 +93,44 @@ fn a_partition_loses_a_value_until_repair_is_on() -> Result[(), ()] {
     Ok(())
 }
 
+/// The line is cut between `n1` and `n2` for ten seconds while `n0` accepts a
+/// value every 100 ms. `n1` may send each value of the first half second, until
+/// the first message expires, and then one message every half second.
+@test
+fn a_long_partition_does_not_multiply_repeats() -> Result[(), ()] {
+    let mut c = start(1, 5, glomers.broadcast.REPAIRED)
+    for i in 0u64 .. 5 {
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, Ask(0, i, LINE))
+    }
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(100))
+    maelstrom_sim.cluster.apply(
+        glomers.broadcast.program(),
+        mut c,
+        Cut([false, false, true, true, true]),
+    )
+    for value in 0u64 .. 100 {
+        maelstrom_sim.cluster.apply(
+            glomers.broadcast.program(),
+            mut c,
+            Ask(1, 0, "{\"type\":\"broadcast\",\"message\":\(value)}"),
+        )
+        maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(200 + value * 100))
+    }
+    let mut across: u64 = 0
+    for e in maelstrom_sim.cluster.history(c) {
+        if let Sent(_, from, to, _) = e.what {
+            if from == "n1" && to == "n2" {
+                across += 1
+            }
+        }
+    }
+    assert(across <= 7 + 20)
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, Heal)
+    maelstrom_sim.cluster.apply(glomers.broadcast.program(), mut c, RunTo(13000))
+    assert(list.is_empty(judge(mut c)))
+    Ok(())
+}
+
 /// Random broadcasts through a storm. Every node must end with every value.
 pub fn campaign(seed: u64, nodes: u64, strategy: glomers.broadcast.Config) -> client.Report {
     let mut c: Cluster = maelstrom_sim.cluster.new(

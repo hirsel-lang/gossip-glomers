@@ -40,7 +40,13 @@ pub type Note: key + send = Sent(u64, List[i64]) | Flush
 pub type Neighbour: key + send {
     id: String,
     /// Values this neighbour still has to confirm and no message is carrying.
-    owed: List[i64]
+    owed: List[i64],
+    /// Messages it has neither confirmed nor let expire.
+    unanswered: u64,
+    /// Whether its latest message expired. A silent neighbour gets one message
+    /// at a time with everything it is owed, so that a long partition does not
+    /// bury the nodes in repeats.
+    silent: bool
 }
 
 pub type State: send {
@@ -68,11 +74,19 @@ pub fn new(config: Config) -> State {
 }
 
 fn connect(mut s: State, ids: List[String]) {
-    let mut next: List[Neighbour] = list.new()
     for id in ids {
-        list.push(mut next, Neighbour(id: clone(id), owed: clone(s.values)))
+        if !list.any(
+            s.neighbours,
+            fn(x) {
+                x.id == id
+            },
+        ) {
+            list.push(
+                mut s.neighbours,
+                Neighbour(id: clone(id), owed: clone(s.values), unanswered: 0, silent: false),
+            )
+        }
     }
-    s.neighbours = take next
 }
 
 fn tree(n: Node, children: u64) -> List[String] {
@@ -104,15 +118,17 @@ fn learn(mut s: State, value: i64, from: String) -> bool {
 
 fn flush(mut s: State, mut n: Node) {
     for i in 0 .. list.len(s.neighbours) {
-        if list.is_empty(s.neighbours[i].owed) {
+        if list.is_empty(s.neighbours[i].owed)
+            || s.neighbours[i].silent && s.neighbours[i].unanswered > 0 {
             continue
         }
         let values = replace(mut s.neighbours[i].owed, list.new())
         let to = clone(s.neighbours[i].id)
         match s.config.retry_ms {
-            Some(
-                ms,
-            ) => maelstrom.node.call(mut n, to, Gossip(clone(values)), ms, Sent(i, take values)),
+            Some(ms) => {
+                s.neighbours[i].unanswered += 1
+                maelstrom.node.call(mut n, to, Gossip(clone(values)), ms, Sent(i, take values))
+            },
             None => maelstrom.node.send(mut n, to, Gossip(take values)),
         }
     }
@@ -163,7 +179,16 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
                 schedule(mut s, mut n)
             }
         },
+        Answered(Sent(to, _), _) => {
+            s.neighbours[to].unanswered -= 1
+            s.neighbours[to].silent = false
+            if !list.is_empty(s.neighbours[to].owed) {
+                schedule(mut s, mut n)
+            }
+        },
         Failed(Sent(to, take values), _) => {
+            s.neighbours[to].unanswered -= 1
+            s.neighbours[to].silent = true
             s.retries += 1
             for value in values {
                 list.push(mut s.neighbours[to].owed, value)
