@@ -1,0 +1,65 @@
+// Runs the echo node as a plain process and feeds it what Maelstrom never
+// does: a broken line, a line longer than the read buffer, and a last line
+// without a newline before the input ends.
+
+const LONG: u64 = 300000
+
+fn request(id: u64, body: String) -> String {
+    "{\"src\":\"c1\",\"dest\":\"n1\",\"body\":{\"msg_id\":\(id),\(body)}}"
+}
+
+fn answer(kind: String, id: u64) -> String {
+    "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"\(kind)\",\"in_reply_to\":\(id)}}"
+}
+
+fn echoed(text: String, id: u64) -> String {
+    "{\"src\":\"n1\",\"dest\":\"c1\",\"body\":{\"type\":\"echo_ok\",\"echo\":\"\(text)\",\"in_reply_to\":\(id)}}"
+}
+
+fn feed(cli: Exec, until: Until, take input: String) -> Option[(Termination, String)] waits {
+    let l = Launch(
+        program: "echo",
+        args: [b"-c", b"exec .bin/echo"],
+        env: [],
+        dir: "root",
+        path: "",
+        io: Streams(stdin: Piped, stdout: Piped, stderr: Discard),
+    )
+    let Spawned(take p, take writer, take reader, _) = result.ok(exec.spawn(cli, l))?
+    let mut proc = take p
+    let mut to = option.unwrap(take writer)
+    let mut from = option.unwrap(take reader)
+    // The node answers a line once it has all of it, so this cannot block
+    // on replies nobody reads.
+    let all = string.as_bytes(input)
+    let mut sent = 0u64
+    while sent < list.len(all) {
+        let rest = list.slice(all, sent, list.len(all))
+        sent += result.ok(host.send_pair(mut to, rest, string.as_bytes(""), until))?
+    }
+    drop(take to)
+    let mut raw: Bytes = list.with_capacity(LONG + 65536)
+    while result.ok(host.recv_bounded(mut from, mut raw, 65536, until))? != 0 {
+        list.reserve(mut raw, 65536)
+    }
+    let ended = result.ok(exec.wait(mut proc, until))?
+    Some((ended, string.lossy_utf8(raw)))
+}
+
+/// What went wrong, if anything did.
+pub fn check(cli: Exec, until: Until) -> Option[String] waits {
+    let mut long = ""
+    std.string.push_repeat(mut long, "x", LONG)
+    let input = "\(request(1, "\"type\":\"init\",\"node_id\":\"n1\",\"node_ids\":[\"n1\"]"))\nnot JSON\n\(request(2, "\"type\":\"echo\",\"echo\":\"\(long)\""))\n\(request(3, "\"type\":\"echo\",\"echo\":\"last\""))"
+    let want = "\(answer("init_ok", 1))\n\(echoed(long, 2))\n\(echoed("last", 3))\n"
+    match feed(cli, until, take input) {
+        None => Some("the node could not be run"),
+        Some((Exited(0), got)) if got == want => None,
+        Some(
+            (Exited(0), got),
+        ) => Some(
+            "expected \(string.byte_len(want)) bytes of replies, got \(string.byte_len(got))",
+        ),
+        Some(_) => Some("the node did not exit cleanly when its input ended"),
+    }
+}

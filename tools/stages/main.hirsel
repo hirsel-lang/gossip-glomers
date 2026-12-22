@@ -1,7 +1,7 @@
 // Runs stages against the external Maelstrom checker and judges each one.
 
 const USAGE: String =
-    "usage: stages list | build | run STAGE... | run all | judge STAGE... | judge all\n"
+    "usage: stages list | build | pipe | run STAGE... | run all | judge STAGE... | judge all\n"
 
 const AT_ONCE: u64 = 3
 
@@ -359,6 +359,19 @@ pub fn main(
             }
             let kept = std.file.write(d, ".bin/revision", string.as_bytes(text))
             good && result.is_ok(kept)
+        },
+        Some(command) if command == "pipe" => {
+            let until = At(c, std.clock.deadline_after_ms(host.mono_ns(c), 20000))
+            match pipe.check(cli, until) {
+                None => {
+                    say(out, "PASS     the echo node reads its input to the end")
+                    true
+                },
+                Some(why) => {
+                    say(out, "FAIL     the echo node: \(why)")
+                    false
+                },
+            }
         },
         Some(command) if (command == "run" || command == "judge") && args.len(a) > 1 => {
             let mut chosen: List[plan.Stage] = list.new()

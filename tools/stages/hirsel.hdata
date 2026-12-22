@@ -8,6 +8,7 @@ pkg_v1.Package(
         ("edn.hirsel", "edn"),
         ("history.hirsel", "history"),
         ("main.hirsel", "main"),
+        ("pipe.hirsel", "pipe"),
         ("plan.hirsel", "plan"),
         ("verdict.hirsel", "verdict"),
         ("wire.hirsel", "wire"),

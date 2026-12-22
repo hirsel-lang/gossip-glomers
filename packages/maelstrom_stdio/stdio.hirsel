@@ -17,6 +17,10 @@ pub fn run[S, B, C](
     let mut n: maelstrom.node.Node[B, C] = maelstrom.node.new()
     let mut buffer: Bytes = list.with_capacity(65536)
     loop {
+        // Reading into a full buffer returns 0, as the end of input does.
+        if list.len(buffer) == list.capacity(buffer) {
+            list.reserve(mut buffer, list.len(buffer))
+        }
         let until = match maelstrom.node.next_wake(mut n) {
             Some(at) => At(c, at * NS_PER_MS),
             None => Never,
