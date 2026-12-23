@@ -55,6 +55,8 @@ pub fn respond(root: Dir, path: String) -> Result[std.http.Response, std.http.Ha
             inode,
             offset: 0,
             length: size,
+            // People edit the page's files while the server runs.
+            edits: InPlace,
         ),
     )?
     std.http.header(mut response, b"Content-Type", std.http.copy_bytes(string.as_bytes(kind)))?
