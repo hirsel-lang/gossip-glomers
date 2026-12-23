@@ -269,7 +269,7 @@ pub fn step(
     }
     let _ = ui_core.app.take_meter_dirty(mut app.sess)
     let simulator = app.tabs.selected == SIMULATOR
-    for take s in take ui_core.root.drain_signals(mut app.sess.root) {
+    for take s in ui_core.root.drain_signals(mut app.sess.root) {
         match take s {
             SigAction(m) => {
                 handle(mut app, m)
@@ -348,7 +348,7 @@ pub fn step(
         app.dirty = true
         frame.wants_frames = true
     }
-    for take s in take ui_core.root.drain_signals(mut app.sess.root) {
+    for take s in ui_core.root.drain_signals(mut app.sess.root) {
         ui_host_web.protocol.handle_host_signal(mut app.host, take s)
     }
     frame.cursor = app.host.cursor

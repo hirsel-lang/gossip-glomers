@@ -404,7 +404,7 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
 /// Takes the lines sent since the last call, in order.
 pub fn take_outbox[B, C](codec: Codec[B], mut n: Node[B, C]) -> List[Outgoing] {
     let mut out: List[Outgoing] = list.with_capacity(list.len(n.outbox))
-    for take d in take replace(mut n.outbox, list.new()) {
+    for take d in replace(mut n.outbox, list.new()) {
         match take d {
             Say(
                 to,

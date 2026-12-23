@@ -145,7 +145,7 @@ fn carry_out[M: send](
     to: Sender[M],
     wrap: fn(take Notice) -> M,
 ) waits {
-    for take e in take cluster.take_effects(mut r.cluster) {
+    for take e in cluster.take_effects(mut r.cluster) {
         match take e {
             Start(lane, node) => {
                 if let Some(take old) = replace(mut r.lanes[lane][node], None) {

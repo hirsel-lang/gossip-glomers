@@ -144,7 +144,7 @@ fn store(mut s: State, mut n: Node, key: String) {
             if !p.loaded || !list.is_empty(p.writing) || list.is_empty(p.queue) {
                 return false
             }
-            for take w in take replace(mut p.queue, list.new()) {
+            for take w in replace(mut p.queue, list.new()) {
                 if list.len(p.writing) < CHUNK_LIMIT {
                     list.push(mut p.writing, take w)
                 } else {
