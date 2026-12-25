@@ -535,7 +535,12 @@ pub fn heard(mut c: Cluster, now_ms: u64, lane: u64, node: u64, take line: Strin
                             }
                         }
                     }
-                } else if option.unwrap_or(c.spec.service, "") == dest {
+                } else if (
+                    match c.spec.service {
+                        Some(service) => service == dest,
+                        None => false,
+                    }
+                ) {
                     to = Some(Store)
                 } else {
                     for i in 0 .. c.spec.nodes {

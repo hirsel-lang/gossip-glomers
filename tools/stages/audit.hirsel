@@ -197,7 +197,10 @@ pub fn check(
     } else if s.workload == "txn-rw-register" {
         transactions(h, std.string.contains(s.args, "read-committed"), results, mut out)
     }
-    let events = option.unwrap_or(log, list.new())
+    let events = match log {
+        Some(xs) => clone(xs),
+        None => list.new(),
+    }
     if list.is_empty(events) {
         if h.cuts > 0 {
             say(mut out.unsure, "messages were not logged, so nothing shows what the cuts dropped")

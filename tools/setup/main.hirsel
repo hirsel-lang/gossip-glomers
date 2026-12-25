@@ -27,7 +27,7 @@ fn setup(e: Env, d: Dir) -> Result[(), String] waits {
     let java = result.unwrap_or(required(e, "JAVA"), "/usr/bin/java")
     let path = required(e, "PATH")?
     let home = required(e, "HOME")?
-    let cache = result.unwrap_or(required(e, "HIRSEL_CACHE_DIR"), "\(home)/.cache/hirsel")
+    let cache = result.unwrap_or(required(e, "CACHE_DIR"), "\(home)/.cache/hirsel")
     let _bin = std.dir.create_dir_all(d, ".bin") ?=> |_| "cannot make .bin"
     let mut dirs = ""
     let mut at_byte = 0u64
