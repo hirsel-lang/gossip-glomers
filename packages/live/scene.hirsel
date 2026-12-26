@@ -61,13 +61,28 @@ pub type Operation: codec + send {
     answer: Option[(u64, String)]
 }
 
+pub opaque type Recent[T]: codec + send {
+    items: List[T],
+    head: u64
+}
+
+pub fn count[T](xs: Recent[T]) -> u64 noalloc {
+    list.len(xs.items)
+}
+
+/// At index zero is the oldest entry still remembered.
+pub fn at[T](xs: Recent[T], i: u64) -> View[T] in xs noalloc {
+    assert(i < count(xs))
+    view xs.items[(xs.head + i) % REMEMBERED]
+}
+
 pub type LaneSeen: codec + send {
     nodes: List[NodeSeen],
     flight: Map[u64, Hop],
     /// Messages between nodes since the start.
     between: u64,
-    past: List[Past],
-    operations: List[Operation],
+    past: Recent[Past],
+    operations: Recent[Operation],
     verdict: Option[(Tone, String)]
 }
 
@@ -103,8 +118,8 @@ pub fn new(which: catalogue.Which) -> Scene {
                 nodes: take nodes,
                 flight: map.new(),
                 between: 0,
-                past: list.new(),
-                operations: list.new(),
+                past: Recent(items: list.new(), head: 0),
+                operations: Recent(items: list.new(), head: 0),
                 verdict: None,
             ),
         )
@@ -119,11 +134,13 @@ pub fn between_nodes(h: Hop) -> bool noalloc {
     }
 }
 
-fn remember[T: send](mut xs: List[T], take x: T) {
-    if list.len(xs) >= REMEMBERED {
-        let _ = list.remove(mut xs, 0)
+fn remember[T: send](mut xs: Recent[T], take x: T) {
+    if list.len(xs.items) < REMEMBERED {
+        list.push(mut xs.items, take x)
+    } else {
+        xs.items[xs.head] = take x
+        xs.head = (xs.head + 1) % REMEMBERED
     }
-    list.push(mut xs, take x)
 }
 
 pub fn fold(mut s: Scene, at_ms: u64, what: Event) {
@@ -176,9 +193,9 @@ pub fn fold(mut s: Scene, at_ms: u64, what: Event) {
         ),
         Answered(lane, op, text) => {
             let l: u64 = int.widen(lane)
-            for i in 0 .. list.len(s.lanes[l].operations) {
-                if s.lanes[l].operations[i].id == op {
-                    s.lanes[l].operations[i].answer = Some((at_ms, clone(text)))
+            for i in 0 .. list.len(s.lanes[l].operations.items) {
+                if s.lanes[l].operations.items[i].id == op {
+                    s.lanes[l].operations.items[i].answer = Some((at_ms, clone(text)))
                 }
             }
         },
@@ -186,4 +203,48 @@ pub fn fold(mut s: Scene, at_ms: u64, what: Event) {
             s.lanes[int.widen(lane)].verdict = Some((tone, clone(text)))
         },
     }
+}
+
+@test
+fn a_late_viewer_keeps_the_newest_entries_in_order() -> Result[(), ()] {
+    let mut s = new(Broadcast)
+    let n = 2 * REMEMBERED + 3
+    for i in 0 .. n {
+        fold(mut s, i, Asked(lane: 0, op: i, node: 0, text: "read"))
+        let hop = Hop(
+            from: Node(0),
+            to: Node(1),
+            sent_ms: i,
+            due_ms: i,
+            label: "read",
+            body: "\(i)",
+        )
+        fold(mut s, i, Sent(lane: 0, id: i, hop: take hop))
+        fold(mut s, i, Ended(lane: 0, id: i, fate: Arrived))
+    }
+    let mut wire: Bytes = list.new()
+    let hello: News = Welcome(now_ms: n, scene: take s)
+    result.unwrap(std.codec.encode(std.codec.of(), mut wire, hello))
+    let news: News = result.unwrap(std.codec.decode(std.codec.of(), wire))
+    let Welcome(now_ms: _, scene: take snapshot) = news else {
+        fail("expected a scene")
+    }
+    let mut seen = snapshot
+    fold(mut seen, n, Asked(lane: 0, op: n, node: 0, text: "new"))
+    fold(mut seen, n, Answered(lane: 0, op: n - REMEMBERED, text: "expired"))
+    fold(mut seen, n, Answered(lane: 0, op: n - 1, text: "found"))
+    let lane = seen.lanes[0]
+    assert(count(lane.past) == REMEMBERED && count(lane.operations) == REMEMBERED)
+    for i in 0 .. REMEMBERED {
+        let id = n - REMEMBERED + i
+        assert(at(lane.past, i).hop.body == "\(id)")
+        let op = at(lane.operations, i)
+        assert(op.id == id + 1)
+        if op.id == n - 1 {
+            assert(op.answer == Some((n, "found")))
+        } else {
+            assert(option.is_none(op.answer))
+        }
+    }
+    Ok(())
 }

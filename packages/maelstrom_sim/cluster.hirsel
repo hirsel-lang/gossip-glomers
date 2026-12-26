@@ -77,6 +77,7 @@ pub opaque type Cluster[S, B, C] {
     config: Config,
     members: List[Member[S, B, C]],
     names: List[String],
+    name_index: Map[String, u64],
     sequential: services.Service,
     linearizable: services.Service,
     draws: std.sim.world.Plan,
@@ -113,9 +114,12 @@ pub fn new[S, B, C](
 ) -> Cluster[S, B, C] {
     let mut members: List[Member[S, B, C]] = list.new()
     let mut names: List[String] = list.new()
+    let mut name_index: Map[String, u64] = map.new()
     for i in 0 .. config.nodes {
         list.push(mut members, Member(node: maelstrom.node.new(), state: state(i)))
-        list.push(mut names, "n\(i)")
+        let name = "n\(i)"
+        list.push(mut names, clone(name))
+        map.insert(mut name_index, take name, i)
     }
     // Callers may plan their faults from the same seed, so the draws differ from it.
     let draws = std.sim.world.plan(config.seed ^ 0xde1a)
@@ -123,6 +127,7 @@ pub fn new[S, B, C](
         config: take config,
         members: take members,
         names: take names,
+        name_index: take name_index,
         sequential: services.new(Sequential),
         linearizable: services.new(Linearizable),
         draws: take draws,
@@ -204,12 +209,7 @@ pub fn service[S, B, C](
 }
 
 fn node_index[S, B, C](c: Cluster[S, B, C], name: String) -> Option[u64] noalloc {
-    for i in 0 .. list.len(c.names) {
-        if c.names[i] == name {
-            return Some(i)
-        }
-    }
-    None
+    option.copied(map.get(c.name_index, name))
 }
 
 fn is_client(name: String) -> bool noalloc {
@@ -231,16 +231,12 @@ fn transmit[S, B, C](mut c: Cluster[S, B, C], from: String, to: String, take lin
         if c.config.jitter_ms > 0 {
             delay += std.sim.world.pick(mut c.draws, c.config.jitter_ms + 1)
         }
-        let chosen = list.position(
-            c.losing,
-            fn(pair) {
-                pair.0 == from && pair.1 == to
-            },
-        )
-        if let Some(i) = chosen {
-            let _ = list.remove(mut c.losing, i)
-            note(mut c, Lost(id, Dropped))
-            return
+        for i in 0 .. list.len(c.losing) {
+            if c.losing[i].0 == from && c.losing[i].1 == to {
+                let _ = list.swap_remove(mut c.losing, i)
+                note(mut c, Lost(id, Dropped))
+                return
+            }
         }
         if c.config.loss_percent > 0
             && std.sim.world.pick(mut c.draws, 100) < c.config.loss_percent {
@@ -267,6 +263,9 @@ fn collect[S, B, C](p: maelstrom.node.Program[S, B, C], mut c: Cluster[S, B, C],
 }
 
 fn divided[S, B, C](c: Cluster[S, B, C], from: String, to: String) -> bool noalloc {
+    if option.is_none(c.cut) && list.is_empty(c.config.episodes) {
+        return false
+    }
     let Some(a) = node_index(c, from) else {
         return false
     }

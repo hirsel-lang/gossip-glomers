@@ -162,3 +162,33 @@ fn final_writes_give_read_committed_through_storms() -> Result[(), ()] {
     }
     Ok(())
 }
+
+@test
+fn retries_preserve_final_write_order_and_version_steps() -> Result[(), ()] {
+    let mut c = start(client.config(1, 2), FinalWrites)
+    let p = glomers.txn.program()
+    maelstrom_sim.cluster.apply(p, mut c, Lose("n0", "n1"))
+    maelstrom_sim.cluster.apply(p, mut c, Lose("n0", "n1"))
+    let body =
+        "{\"type\":\"txn\",\"txn\":[[\"w\",0,1],[\"w\",64,2],[\"w\",-1,3],[\"w\",63,4],[\"r\",0,null],[\"w\",64,5],[\"w\",0,6],[\"w\",-1,7]]}"
+    maelstrom_sim.cluster.apply(p, mut c, Ask(0, 0, take body))
+    maelstrom_sim.cluster.apply(p, mut c, RunTo(3000))
+    let mut sent: List[u64] = list.new()
+    let mut dropped: List[u64] = list.new()
+    for e in maelstrom_sim.cluster.history(c) {
+        match e.what {
+            Sent(id, "n0", "n1", line) => {
+                assert(string.contains(
+                    line,
+                    "\"changes\":[[63,4,1,0,3],[64,5,1,0,5],[0,6,1,0,6],[-1,7,1,0,7]]",
+                ))
+                list.push(mut sent, id)
+            },
+            Lost(id, Dropped) => list.push(mut dropped, id),
+            _ => (),
+        }
+    }
+    assert(list.len(sent) == 3 && dropped == [sent[0], sent[1]])
+    assert(maelstrom_sim.cluster.outstanding(c, 0) == 0)
+    Ok(())
+}

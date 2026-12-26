@@ -69,7 +69,8 @@ fn recent(p: live.scene.Past, now: f64) -> bool noalloc {
 /// Whether a mark still has to go away.
 pub fn fading(c: Controls) -> bool {
     for lane in live.tape.shown(c.tape).lanes {
-        for p in lane.past {
+        for i in 0 .. live.scene.count(lane.past) {
+            let p = live.scene.at(lane.past, i)
             if recent(p, live.tape.at_ms(c.tape)) {
                 return true
             }
@@ -413,8 +414,8 @@ fn picture(
             )
         }
     }
-    for i in 0 .. list.len(seen.past) {
-        let p = seen.past[i]
+    for i in 0 .. live.scene.count(seen.past) {
+        let p = live.scene.at(seen.past, i)
         if !recent(p, now) || (many && !live.scene.between_nodes(p.hop)) {
             continue
         }
@@ -495,10 +496,10 @@ fn table(l: look.Look, title: String, take lines: List[msg.El], rows: u64, w: f3
 /// The last operations, newest first.
 fn operations(l: look.Look, seen: live.scene.LaneSeen, w: f32) -> msg.El {
     let mut lines: List[msg.El] = list.new()
-    let mut i = list.len(seen.operations)
+    let mut i = live.scene.count(seen.operations)
     while i > 0 && list.len(lines) < 4 {
         i -= 1
-        let op = seen.operations[i]
+        let op = live.scene.at(seen.operations, i)
         let (end, color) = match op.answer {
             Some(
                 (when, text),
@@ -529,10 +530,10 @@ fn operations(l: look.Look, seen: live.scene.LaneSeen, w: f32) -> msg.El {
 /// The last messages to arrive or get lost, newest first.
 fn traffic(l: look.Look, seen: live.scene.LaneSeen, spec: live.catalogue.Spec, w: f32) -> msg.El {
     let mut lines: List[msg.El] = list.new()
-    let mut i = list.len(seen.past)
+    let mut i = live.scene.count(seen.past)
     while i > 0 && list.len(lines) < 5 {
         i -= 1
-        let p = seen.past[i]
+        let p = live.scene.at(seen.past, i)
         let route = "\(called(p.hop.from, spec)) → \(called(p.hop.to, spec))"
         let (text, color) = if p.fate == Arrived {
             (clone(p.hop.body), l.th.text)

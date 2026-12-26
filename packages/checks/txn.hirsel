@@ -20,6 +20,36 @@ type Writer: plain {
     last: bool
 }
 
+fn index_writers(txns: List[Txn]) -> Map[(i64, i64), Writer] {
+    let mut writers: Map[(i64, i64), Writer] = map.new()
+    let mut latest: Map[i64, (u64, i64)] = map.new()
+    for i in 0 .. list.len(txns) {
+        let ops = txns[i].ops
+        let mut j = list.len(ops)
+        while j > 0 {
+            j -= 1
+            if !ops[j].writes {
+                continue
+            }
+            let key = ops[j].key
+            let value = option.unwrap(ops[j].value)
+            let last = map.update_or_insert(
+                mut latest,
+                key,
+                (i, value),
+                fn(mut found: (u64, i64)) -> bool {
+                    if found.0 != i {
+                        found = (i, value)
+                    }
+                    found.1 == value
+                },
+            )
+            map.insert(mut writers, (key, value), Writer(txn: i, last))
+        }
+    }
+    writers
+}
+
 /// Checks transactions whose writes to a key all differ.
 ///
 /// At every level a transaction reads its own writes, and values come from
@@ -30,37 +60,31 @@ type Writer: plain {
 /// need the order of writes are left to Elle.
 pub fn judge(txns: List[Txn], read_committed: bool) -> List[String] {
     let mut problems: List[String] = list.new()
-    let mut writers: Map[(i64, i64), Writer] = map.new()
-    for i in 0 .. list.len(txns) {
-        let ops = txns[i].ops
-        for j in 0 .. list.len(ops) {
-            if !ops[j].writes {
-                continue
-            }
-            let mut last = true
-            for k in j + 1 .. list.len(ops) {
-                last = last && !(ops[k].writes && ops[k].key == ops[j].key)
-            }
-            map.insert(mut writers, (ops[j].key, option.unwrap(ops[j].value)), Writer(txn: i, last))
-        }
+    let writers = index_writers(txns)
+    let n = list.len(txns)
+    let mut readers: List[List[u64]] = list.with_capacity(n)
+    let mut left: List[u64] = list.with_capacity(n)
+    for _ in 0 .. n {
+        list.push(mut readers, list.new())
+        list.push(mut left, 0)
     }
-    let mut reads_from: List[List[u64]] = list.new()
+    let mut own: Map[i64, (u64, i64)] = map.new()
     for i in 0 .. list.len(txns) {
-        list.push(mut reads_from, list.new())
         if txns[i].outcome != Committed {
             continue
         }
-        let mut own: Map[i64, i64] = map.new()
         for a in txns[i].ops {
             if a.writes {
-                map.insert(mut own, a.key, option.unwrap(a.value))
+                map.insert(mut own, a.key, (i, option.unwrap(a.value)))
                 continue
             }
-            if let Some(mine) = map.get(own, a.key) {
-                if a.value != Some(mine) {
-                    list.push(mut problems, "transaction \(i) missed its own write to \(a.key)")
+            if let Some((txn, value)) = map.get(own, a.key) {
+                if txn == i {
+                    if a.value != Some(value) {
+                        list.push(mut problems, "transaction \(i) missed its own write to \(a.key)")
+                    }
+                    continue
                 }
-                continue
             }
             let Some(value) = a.value else {
                 continue
@@ -82,10 +106,11 @@ pub fn judge(txns: List[Txn], read_committed: bool) -> List[String] {
                     mut problems, "transaction \(i) read \(value) at \(a.key), which \(w.txn) replaced",
                 )
             }
-            list.push(mut reads_from[i], w.txn)
+            list.push(mut readers[w.txn], i)
+            left[i] += 1
         }
     }
-    if let Some(i) = circle(reads_from) {
+    if let Some(i) = circle(readers, mut left) {
         list.push(mut problems, "transaction \(i) reads from itself through others")
     }
     problems
@@ -93,21 +118,12 @@ pub fn judge(txns: List[Txn], read_committed: bool) -> List[String] {
 
 /// A transaction that is left when those that read from nothing are removed
 /// again and again.
-fn circle(reads_from: List[List[u64]]) -> Option[u64] {
-    let n = list.len(reads_from)
-    let mut readers: List[List[u64]] = list.new()
-    let mut left: List[u64] = list.new()
-    let mut free: List[u64] = list.new()
+fn circle(readers: List[List[u64]], mut left: List[u64]) -> Option[u64] {
+    let n = list.len(readers)
+    let mut free: List[u64] = list.with_capacity(n)
     for i in 0 .. n {
-        list.push(mut readers, list.new())
-        list.push(mut left, list.len(reads_from[i]))
-        if list.is_empty(reads_from[i]) {
+        if left[i] == 0 {
             list.push(mut free, i)
-        }
-    }
-    for i in 0 .. n {
-        for from in reads_from[i] {
-            list.push(mut readers[from], i)
         }
     }
     while let Some(i) = list.pop(mut free) {
@@ -180,5 +196,19 @@ fn each_anomaly_is_caught_at_the_level_that_forbids_it() -> Result[(), ()] {
         done([r(2, 1)]),
     ]
     assert(list.is_empty(judge(allowed, true)))
+    Ok(())
+}
+
+@test
+fn repeated_values_and_interleaved_keys_keep_the_last_writer() -> Result[(), ()] {
+    let history: List[
+        Txn,
+    ] = [
+        done([w(1, 7), w(-2, 8), w(1, 9), w(-2, 10), w(1, 7)]),
+        done([r(1, 7), r(-2, 8), r(1, 9), r(-2, 10)]),
+        done([w(1, 9), r(1, 9)]),
+    ]
+    assert(judge(history, true) == ["transaction 1 read 8 at -2, which 0 replaced"])
+    assert(list.is_empty(judge(history, false)))
     Ok(())
 }
