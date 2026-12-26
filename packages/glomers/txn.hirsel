@@ -17,9 +17,9 @@ pub type Note: key + send = Sent(u64)
 
 type Peer: send {
     id: String,
-    /// Messages this peer has not confirmed, oldest first.
-    owed: List[List[Change]],
-    /// How many of them the outstanding message carries.
+    changes: List[Change],
+    owed: List[u64],
+    head: u64,
     sending: u64
 }
 
@@ -110,35 +110,65 @@ fn owe(mut s: State, changes: List[Change]) {
         return
     }
     for i in 0 .. list.len(s.peers) {
-        list.push(mut s.peers[i].owed, clone(changes))
+        list.append(mut s.peers[i].changes, changes)
+        let end = list.len(s.peers[i].changes)
+        list.push(mut s.peers[i].owed, end)
     }
 }
 
 /// Sends what `peer` is owed unless a message to it is already out.
 fn send(mut s: State, mut n: Node, peer: u64) {
-    if s.peers[peer].sending > 0 || list.is_empty(s.peers[peer].owed) {
+    if s.peers[peer].sending > 0 {
+        return
+    }
+    let head = s.peers[peer].head
+    let length = list.len(s.peers[peer].owed)
+    if head >= length {
         return
     }
     let count = match s.strategy {
         EachWrite => 1u64,
-        FinalWrites => order.min(BATCH, list.len(s.peers[peer].owed)),
+        FinalWrites => order.min(BATCH, length - head),
     }
     s.peers[peer].sending = count
-    let mut changes: List[Change] = list.new()
-    for i in 0 .. count {
-        for c in s.peers[peer].owed[i] {
-            list.push(mut changes, c)
-        }
+    let start = if head == 0 {
+        0u64
+    } else {
+        s.peers[peer].owed[head - 1]
     }
+    let end = s.peers[peer].owed[head + count - 1]
+    let changes = clone(list.slice(s.peers[peer].changes, start, end))
     let to = clone(s.peers[peer].id)
     maelstrom.node.call(mut n, to, Replicate(take changes), RETRY_MS, Sent(peer))
+}
+
+fn acknowledge(mut p: Peer) {
+    p.head += p.sending
+    p.sending = 0
+    let length = list.len(p.owed)
+    if p.head >= length {
+        list.clear(mut p.changes)
+        list.clear(mut p.owed)
+        p.head = 0
+    } else if p.head >= 256 && p.head * 2 >= length {
+        let used = p.owed[p.head - 1]
+        list.drop_prefix(mut p.changes, used)
+        list.drop_prefix(mut p.owed, p.head)
+        for i in 0 .. list.len(p.owed) {
+            p.owed[i] -= used
+        }
+        p.head = 0
+    }
 }
 
 fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
     match e {
         Started => for id in maelstrom.node.cluster(n) {
             if id != maelstrom.node.id(n) {
-                list.push(mut s.peers, Peer(id: clone(id), owed: list.new(), sending: 0))
+                list.push(
+                    mut s.peers,
+                    Peer(id: clone(id), changes: list.new(), owed: list.new(), head: 0, sending: 0),
+                )
             }
         },
         Asked(request, Txn(ops)) => {
@@ -164,16 +194,7 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
             maelstrom.node.reply(mut n, request, ReplicateOk)
         },
         Answered(Sent(peer), _) => {
-            let rest = replace(mut s.peers[peer].owed, list.new())
-            let done = s.peers[peer].sending
-            let mut i = 0u64
-            for take changes in take rest {
-                if i >= done {
-                    list.push(mut s.peers[peer].owed, take changes)
-                }
-                i += 1
-            }
-            s.peers[peer].sending = 0
+            acknowledge(mut s.peers[peer])
             send(mut s, mut n, peer)
         },
         Failed(Sent(peer), _) => {
