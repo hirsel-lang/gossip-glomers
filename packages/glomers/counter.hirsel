@@ -79,7 +79,7 @@ fn number(text: String) -> i64 {
 fn missing(a: Answer) -> bool {
     match a {
         Error(Refused(code, _)) => code == maelstrom.node.KEY_DOES_NOT_EXIST,
-        _ => false,
+        Ok(..) | Error(maelstrom.node.Expired | maelstrom.node.Refused(..)) => false,
     }
 }
 
@@ -97,7 +97,7 @@ fn shared(mut n: Node, take note: Note, answer: Answer) {
             let from = match answer {
                 Ok(Value(text)) => number(text),
                 _ if missing(answer) => 0i64,
-                _ => {
+                Ok(maelstrom.kv.Value(..) | maelstrom.kv.Done) | Error(..) => {
                     ask(mut n, Read("total"), Fetch(take request, delta))
                     return
                 },
@@ -118,9 +118,10 @@ fn shared(mut n: Node, take note: Note, answer: Answer) {
         Glance(take request) => match answer {
             Ok(Value(text)) => maelstrom.node.reply(mut n, request, ReadOk(number(text))),
             _ if missing(answer) => maelstrom.node.reply(mut n, request, ReadOk(0)),
-            _ => ask(mut n, Read("total"), Glance(take request)),
+            Ok(maelstrom.kv.Value(..) | maelstrom.kv.Done)
+                | Error(..) => ask(mut n, Read("total"), Glance(take request)),
         },
-        _ => (),
+        Learn | Store(..) | Sync(..) | Part(..) => (),
     }
 }
 
@@ -200,7 +201,7 @@ fn owned(mut s: State, mut n: Node, note: Note, answer: Answer) {
             match answer {
                 Ok(Value(text)) => learn(mut s, mut n, number(text)),
                 _ if missing(answer) => learn(mut s, mut n, option.unwrap_or(s.known, 0)),
-                _ => {
+                Ok(maelstrom.kv.Value(..) | maelstrom.kv.Done) | Error(..) => {
                     s.busy = true
                     learn_stored(mut n)
                     return
@@ -240,7 +241,7 @@ fn owned(mut s: State, mut n: Node, note: Note, answer: Answer) {
             let part = match answer {
                 Ok(Value(text)) => number(text),
                 _ if missing(answer) => 0i64,
-                _ => {
+                Ok(maelstrom.kv.Value(..) | maelstrom.kv.Done) | Error(..) => {
                     restart_read(mut s, mut n, id)
                     return
                 },
@@ -256,7 +257,7 @@ fn owned(mut s: State, mut n: Node, note: Note, answer: Answer) {
                 map.insert(mut s.reading, id, take rest)
             }
         },
-        _ => (),
+        Fetch(..) | Apply(..) | Glance(..) => (),
     }
 }
 
@@ -289,7 +290,11 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
         },
         Answered(take note, KvOk(take reply)) => finish(mut s, mut n, take note, Ok(take reply)),
         Failed(take note, take failure) => finish(mut s, mut n, take note, Error(take failure)),
-        _ => (),
+        maelstrom.node.Started
+            | maelstrom.node.Asked(_, Add(..) | AddOk | Read | ReadOk(..) | Kv(..) | KvOk(..))
+            | maelstrom.node.Answered(_, Add(..) | AddOk | Read | ReadOk(..) | Kv(..) | KvOk(..))
+            | maelstrom.node.Failed(..)
+            | maelstrom.node.Woke(..) => (),
     }
 }
 

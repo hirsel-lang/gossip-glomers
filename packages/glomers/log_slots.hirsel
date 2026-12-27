@@ -65,7 +65,7 @@ fn commit(key: String) -> String {
 fn refused(a: Answer, code: u64) -> bool {
     match a {
         Error(Refused(c, _)) => c == code,
-        _ => false,
+        Ok(..) | Error(maelstrom.node.Expired | maelstrom.node.Refused(..)) => false,
     }
 }
 
@@ -263,7 +263,12 @@ fn asked(mut s: State, mut n: Node, take request: maelstrom.node.Request, take b
                 ask(mut n, Read(commit(key)), Recall(id, clone(key)))
             }
         },
-        _ => (),
+        log.SendOk(..)
+            | log.PollOk(..)
+            | log.CommitOk
+            | log.CommittedOk(..)
+            | log.Kv(..)
+            | log.KvOk(..) => (),
     }
 }
 
@@ -299,7 +304,7 @@ fn answered(mut s: State, mut n: Node, take note: Note, answer: Answer) {
         Before(id, take key, offset) => {
             let from = match answer {
                 Ok(Value(text)) => Some(log.parse_offset(text)),
-                _ => None,
+                Ok(maelstrom.kv.Value(..) | maelstrom.kv.Done) | Error(..) => None,
             }
             if let Some(at) = from {
                 if at >= offset {
@@ -350,7 +355,23 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[log.Body, Note]) {
         Asked(take request, take body) => asked(mut s, mut n, take request, take body),
         Answered(take note, KvOk(take reply)) => answered(mut s, mut n, take note, Ok(take reply)),
         Failed(take note, take failure) => answered(mut s, mut n, take note, Error(take failure)),
-        _ => (),
+        maelstrom.node.Started
+            | maelstrom.node.Asked(..)
+            | maelstrom.node.Answered(
+                _,
+                log.Send(..)
+                    | log.SendOk(..)
+                    | log.Poll(..)
+                    | log.PollOk(..)
+                    | log.Commit(..)
+                    | log.CommitOk
+                    | log.Committed(..)
+                    | log.CommittedOk(..)
+                    | log.Kv(..)
+                    | log.KvOk(..),
+            )
+            | maelstrom.node.Failed(..)
+            | maelstrom.node.Woke(..) => (),
     }
 }
 

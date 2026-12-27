@@ -60,6 +60,8 @@ pub fn check(cli: Exec, until: Until) -> Option[String] waits {
         ) => Some(
             "expected \(string.byte_len(want)) bytes of replies, got \(string.byte_len(got))",
         ),
-        Some(_) => Some("the node did not exit cleanly when its input ended"),
+        Some(
+            (Exited(..) | Signalled(..), _),
+        ) => Some("the node did not exit cleanly when its input ended"),
     }
 }

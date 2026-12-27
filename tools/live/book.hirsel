@@ -137,7 +137,7 @@ fn place(mut b: Book, offset: u64, message: i64) {
             != message => blame(
             mut b, "Offset \(offset) is message \(order.min(other, message)) on one node and \(order.max(other, message)) on the other.",
         ),
-        _ => {
+        None | Some(..) => {
             let _ = map.insert(mut b.offsets, offset, message)
         },
     }
@@ -195,7 +195,7 @@ pub fn ask(mut b: Book, op: Op) {
         Twice(first, last) => {
             let _ = map.insert(mut b.replaced, first, last)
         },
-        _ => (),
+        Init | Topology | Echo(..) | Generate | Send(..) | Values | Total | Poll | Look => (),
     }
 }
 
@@ -308,7 +308,7 @@ pub fn holds(b: Book, node: u64) -> (String, live.scene.Fill) {
                     },
                 )
             },
-            _ => ("", Nothing),
+            None | Some(..) => ("", Nothing),
         },
         Counter | Txn => match seen {
             Some(one) => ("reads \(one[0])", Everything),

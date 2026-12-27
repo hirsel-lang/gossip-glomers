@@ -113,7 +113,10 @@ fn severed(
 ) -> bool {
     match (a, b) {
         (Node(i), Node(j)) => s.cut && near[int.widen(i)] != near[int.widen(j)],
-        _ => false,
+        (
+            live.scene.Node(..) | live.scene.Store | live.scene.You,
+            live.scene.Node(..) | live.scene.Store | live.scene.You
+        ) => false,
     }
 }
 
@@ -627,7 +630,22 @@ fn slider(l: look.Look, c: Controls, w: f32) -> msg.El {
             Asked(..) => l.sky,
             Healed | Up(..) => l.th.success,
             Divided | Down(..) | Ended(fate: Dropped, ..) => l.th.danger,
-            _ => continue,
+            live.scene.Began
+                | live.scene.Up(..)
+                | live.scene.Down(..)
+                | live.scene.Sent(..)
+                | live.scene.Ended(
+                    lane: _,
+                    id: _,
+                    fate: live.scene.Arrived | live.scene.Cutoff | live.scene.Dropped,
+                )
+                | live.scene.Divided
+                | live.scene.Healed
+                | live.scene.Holds(..)
+                | live.scene.Asked(..)
+                | live.scene.Answered(..)
+                | live.scene.Said(..)
+                | live.scene.Told(..) => continue,
         }
         n += 1
         list.push(

@@ -245,7 +245,15 @@ fn topology(c: Cluster, lane: u64) -> String {
 fn unseen(op: book.Op) -> bool noalloc {
     match op {
         Init | Topology | Values => true,
-        _ => false,
+        book.Echo(..)
+            | book.Generate
+            | book.Send(..)
+            | book.Add(..)
+            | book.Total
+            | book.Append(..)
+            | book.Poll
+            | book.Twice(..)
+            | book.Look => false,
     }
 }
 
@@ -255,7 +263,16 @@ fn request(mut c: Cluster, lane: u64, node: u64, take op: book.Op) {
     let members = match op {
         Init => "\"type\":\"init\",\"node_id\":\"n\(node)\",\"node_ids\":[\(names(c))]",
         Topology => "\"type\":\"topology\",\"topology\":{\(topology(c, lane))}",
-        _ => book.request(op),
+        book.Echo(..)
+            | book.Generate
+            | book.Send(..)
+            | book.Values
+            | book.Add(..)
+            | book.Total
+            | book.Append(..)
+            | book.Poll
+            | book.Twice(..)
+            | book.Look => book.request(op),
     }
     let line = "{\"src\":\"\(CLIENT)\",\"dest\":\"n\(node)\",\"body\":{\"msg_id\":\(id),\(members)}}"
     book.ask(mut c.lanes[lane].book, op)
@@ -339,7 +356,8 @@ fn send(
     doomed: bool,
 ) {
     let ms = match (from, to) {
-        (You, _) | (_, You) => CLIENT_MS,
+        (You, live.scene.Node(..) | live.scene.Store | live.scene.You)
+            | (live.scene.Node(..) | live.scene.Store, You) => CLIENT_MS,
         _ => 50 + std.sim.world.pick(mut c.draws, 101),
     }
     let (said, shown) = region r {
@@ -412,7 +430,15 @@ fn answered(mut c: Cluster, line: String) {
                 let (take text, fill) = book.holds(c.lanes[a.lane].book, a.node)
                 say(mut c, Holds(lane: small(a.lane), node: small(a.node), text: take text, fill))
             },
-            _ => {
+            book.Echo(..)
+                | book.Generate
+                | book.Send(..)
+                | book.Add(..)
+                | book.Total
+                | book.Append(..)
+                | book.Poll
+                | book.Twice(..)
+                | book.Look => {
                 c.lanes[a.lane].busy -= 1
                 let text = option.unwrap_or(said, "an answer that makes no sense")
                 say(mut c, Answered(lane: small(a.lane), op: id, text: take text))
@@ -484,7 +510,10 @@ fn serve(mut c: Cluster, p: Packet) {
 fn divided(c: Cluster, from: live.scene.Place, to: live.scene.Place) -> bool {
     match (from, to) {
         (Node(a), Node(b)) => c.cut && c.spec.near[int.widen(a)] != c.spec.near[int.widen(b)],
-        _ => false,
+        (
+            live.scene.Node(..) | live.scene.Store | live.scene.You,
+            live.scene.Node(..) | live.scene.Store | live.scene.You
+        ) => false,
     }
 }
 
@@ -499,7 +528,7 @@ fn arrive(mut c: Cluster, id: u64, take p: Packet) {
     } else {
         match p.to {
             Node(n) if !c.lanes[l].up[int.widen(n)] => Dropped,
-            _ => Arrived,
+            live.scene.Node(..) | live.scene.Store | live.scene.You => Arrived,
         }
     }
     say(mut c, Ended(lane: small(l), id, fate))
@@ -643,7 +672,10 @@ fn read_all(mut c: Cluster) {
         Counter => Total,
         Log => Poll,
         Txn => Look,
-        _ => return,
+        live.catalogue.Echo
+            | live.catalogue.Ids
+            | live.catalogue.Broadcast
+            | live.catalogue.Spread => return,
     }
     if waiting(c) >= WAITING {
         return
@@ -675,7 +707,12 @@ fn act(mut c: Cluster, deed: live.catalogue.Deed) {
             Spread => for i in 0u64 .. 10 {
                 tap(mut c, (i * 7 + 3) % c.spec.nodes)
             },
-            _ => for i in 0 .. c.spec.nodes {
+            live.catalogue.Echo
+                | live.catalogue.Ids
+                | live.catalogue.Broadcast
+                | live.catalogue.Counter
+                | live.catalogue.Log
+                | live.catalogue.Txn => for i in 0 .. c.spec.nodes {
                 tap(mut c, i)
             },
         },

@@ -31,7 +31,11 @@ type Reading: send {
 fn last(e: std.websocket.Event) -> bool noalloc {
     match e {
         Closed(_) | Reject(_) | Ended => true,
-        _ => false,
+        std.websocket.Need
+            | std.websocket.Text(..)
+            | std.websocket.Message(..)
+            | std.websocket.Ping(..)
+            | std.websocket.Pong(..) => false,
     }
 }
 
@@ -180,7 +184,7 @@ pub fn run(take job: Job) waits {
                     closed = true
                     break
                 },
-                Wire(_) => (),
+                Wire(std.websocket.Need | std.websocket.Text(..) | std.websocket.Pong(..)) => (),
                 Push(take data) => {
                     if let Error(_) = write(mut writer, mut output, 2, data, until) {
                         break

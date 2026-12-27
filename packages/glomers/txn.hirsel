@@ -45,7 +45,7 @@ fn install(mut s: State, c: Change) {
     s.clock = order.max(s.clock, c.version.clock)
     match map.get(s.store, c.key) {
         Some(old) if !version.newer(c.version, old.version) => (),
-        _ => {
+        None | Some(..) => {
             let _ = map.insert(mut s.store, c.key, c)
         },
     }
@@ -201,7 +201,11 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
             s.peers[peer].sending = 0
             send(mut s, mut n, peer)
         },
-        _ => (),
+        maelstrom.node.Started
+            | maelstrom.node.Asked(_, Txn(..) | TxnOk(..) | Replicate(..) | ReplicateOk)
+            | maelstrom.node.Answered(..)
+            | maelstrom.node.Failed(..)
+            | maelstrom.node.Woke(..) => (),
     }
 }
 

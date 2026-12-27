@@ -173,7 +173,7 @@ fn run(mut l: Lane, to_ms: u64, values: u64, since_ms: u64) {
                 mut l.cluster,
                 Step,
             ),
-            _ => break,
+            None | Some(..) => break,
         }
         if option.is_none(l.took_ms) && values > 0 && reached(l, values) == NODES {
             l.took_ms = Some(maelstrom_sim.cluster.now_ms(l.cluster) - since_ms)
@@ -273,7 +273,7 @@ pub fn soonest(l: Lane) -> Option[u64] {
         }
         match best {
             Some((due, old)) if (due, old) <= (p.due_ms, id) => (),
-            _ => {
+            None | Some(..) => {
                 best = Some((p.due_ms, id))
             },
         }

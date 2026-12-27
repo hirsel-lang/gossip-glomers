@@ -27,8 +27,11 @@ pub fn run[S, B, C](
         }
         let ended = match stdin.read(input, mut buffer, until) {
             Ok(count) => count == 0,
-            Error(TimedOut) => false,
-            Error(e) => return Error(Input(e)),
+            Error(e) => if let TimedOut = e {
+                false
+            } else {
+                return Error(Input(e))
+            },
         }
         let now = host.mono_ns(c) / NS_PER_MS
         let used = lines(p, mut s, mut n, now, buffer)

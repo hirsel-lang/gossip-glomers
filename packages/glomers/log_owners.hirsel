@@ -88,14 +88,26 @@ fn commit(key: String) -> String {
 fn missing(a: Answer) -> bool {
     match a {
         Error(Refused(code, _)) => code == maelstrom.node.KEY_DOES_NOT_EXIST,
-        _ => false,
+        Ok(..) | Error(maelstrom.node.Expired | maelstrom.node.Refused(..)) => false,
     }
 }
 
 fn value(a: Answer) -> Option[String] {
     match a {
         Ok(KvOk(Value(text))) => Some(clone(text)),
-        _ => None,
+        Ok(
+            log.Send(..)
+                | log.SendOk(..)
+                | log.Poll(..)
+                | log.PollOk(..)
+                | log.Commit(..)
+                | log.CommitOk
+                | log.Committed(..)
+                | log.CommittedOk(..)
+                | log.Kv(..)
+                | log.KvOk(maelstrom.kv.Value(..) | maelstrom.kv.Done),
+        )
+            | Error(..) => None,
     }
 }
 
@@ -251,7 +263,14 @@ fn merge(mut into: log.Body, take part: log.Body) {
                 list.push(mut out, take x)
             }
         },
-        _ => (),
+        log.Send(..)
+            | log.SendOk(..)
+            | log.Poll(..)
+            | log.Commit(..)
+            | log.CommitOk
+            | log.Committed(..)
+            | log.Kv(..)
+            | log.KvOk(..) => (),
     }
 }
 
@@ -272,7 +291,15 @@ fn close(mut s: State, mut n: Node, id: u64) {
         // Part of a commit may have been stored, so the outcome is unknown.
         let code = match reply {
             CommitOk => maelstrom.node.TIMEOUT,
-            _ => maelstrom.node.TEMPORARILY_UNAVAILABLE,
+            log.Send(..)
+                | log.SendOk(..)
+                | log.Poll(..)
+                | log.PollOk(..)
+                | log.Commit(..)
+                | log.Committed(..)
+                | log.CommittedOk(..)
+                | log.Kv(..)
+                | log.KvOk(..) => maelstrom.node.TEMPORARILY_UNAVAILABLE,
         }
         maelstrom.node.refuse(mut n, request, code, "an owner did not answer")
     } else {
@@ -464,7 +491,12 @@ fn asked(mut s: State, mut n: Node, take request: maelstrom.node.Request, take b
             }
             split(mut s, mut n, take request, CommittedOk(list.new()), tasks)
         },
-        _ => (),
+        log.SendOk(..)
+            | log.PollOk(..)
+            | log.CommitOk
+            | log.CommittedOk(..)
+            | log.Kv(..)
+            | log.KvOk(..) => (),
     }
 }
 
@@ -564,7 +596,7 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[log.Body, Note]) {
         Asked(take request, take body) => asked(mut s, mut n, take request, take body),
         Answered(take note, take body) => answered(mut s, mut n, take note, Ok(take body)),
         Failed(take note, take failure) => answered(mut s, mut n, take note, Error(take failure)),
-        _ => (),
+        maelstrom.node.Started | maelstrom.node.Woke(..) => (),
     }
 }
 

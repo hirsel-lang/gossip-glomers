@@ -124,7 +124,22 @@ fn commits(ops: List[maelstrom_sim.cluster.Operation]) -> List[String] {
             }
             let acked_at = match got {
                 Some((at, CommitOk)) => Some(at),
-                _ => None,
+                None
+                    | Some(
+                        (
+                            _,
+                            glomers.log.Send(..)
+                                | glomers.log.SendOk(..)
+                                | glomers.log.Poll(..)
+                                | glomers.log.PollOk(..)
+                                | glomers.log.Commit(..)
+                                | glomers.log.CommitOk
+                                | glomers.log.Committed(..)
+                                | glomers.log.CommittedOk(..)
+                                | glomers.log.Kv(..)
+                                | glomers.log.KvOk(..),
+                        ),
+                    ) => None,
             }
             list.push(
                 mut made,

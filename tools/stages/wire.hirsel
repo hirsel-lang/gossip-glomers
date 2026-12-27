@@ -293,7 +293,7 @@ pub fn commits(events: List[Event]) -> Commits {
                     made[i].acked_at = Some(now)
                 }
             },
-            _ => (),
+            Cut(..) | Healed => (),
         }
     }
     Commits(

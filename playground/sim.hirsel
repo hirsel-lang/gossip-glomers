@@ -102,7 +102,13 @@ pub fn handle(mut app: Lab, m: msg.Msg) {
             app.picked = None
             app.playing = true
         },
-        _ => (),
+        msg.Tab(..)
+            | msg.Nothing
+            | msg.Do(..)
+            | msg.Speed(..)
+            | msg.Hold
+            | msg.Onward
+            | msg.Latest => (),
     }
 }
 
@@ -362,7 +368,9 @@ fn told(what: maelstrom_sim.cluster.Happening) -> Option[String] {
         Lost(id, Unlucky) => Some("message \(id) is lost"),
         Divided(_) => Some("the network is cut"),
         Healed => Some("the network heals"),
-        _ => None,
+        maelstrom_sim.cluster.Arrived(..)
+            | maelstrom_sim.cluster.Lost(..)
+            | maelstrom_sim.cluster.Woken(..) => None,
     }
 }
 
@@ -480,7 +488,12 @@ fn scrubber(l: look.Look, app: Lab, width: f32) -> msg.El {
         let color = match a.what {
             Ask(_, _, _) => l.sky,
             Heal => l.th.success,
-            _ => l.th.danger,
+            maelstrom_sim.cluster.Cut(..)
+                | maelstrom_sim.cluster.Lose(..)
+                | maelstrom_sim.cluster.Drop(..)
+                | maelstrom_sim.cluster.Delay(..)
+                | maelstrom_sim.cluster.Step
+                | maelstrom_sim.cluster.RunTo(..) => l.th.danger,
         }
         list.push(
             mut kids,

@@ -48,7 +48,7 @@ fn evaluate(s: Service, version: u64, op: maelstrom.kv.Op) -> Outcome {
         },
         Write(key, value) => match lookup(s, version, key) {
             Some(old) if old == value => Same,
-            _ => Changed(clone(key), clone(value)),
+            None | Some(..) => Changed(clone(key), clone(value)),
         },
         Swap(key, from, to, create) => match lookup(s, version, key) {
             Some(old) => if old != from {

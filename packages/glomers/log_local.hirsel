@@ -60,7 +60,12 @@ fn on(
             }
             maelstrom.node.reply(mut n, request, CommittedOk(take found))
         },
-        _ => (),
+        log.SendOk(..)
+            | log.PollOk(..)
+            | log.CommitOk
+            | log.CommittedOk(..)
+            | log.Kv(..)
+            | log.KvOk(..) => (),
     }
 }
 

@@ -10,7 +10,7 @@ fn media(name: String) -> String {
         Some(e) if e == "wasm" => "application/wasm",
         Some(e) if e == "wgsl" => "text/plain; charset=utf-8",
         Some(e) if e == "ttf" => "font/ttf",
-        _ => "application/octet-stream",
+        None | Some(..) => "application/octet-stream",
     }
 }
 

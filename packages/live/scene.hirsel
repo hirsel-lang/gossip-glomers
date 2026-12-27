@@ -130,7 +130,7 @@ pub fn new(which: catalogue.Which) -> Scene {
 pub fn between_nodes(h: Hop) -> bool noalloc {
     match (h.from, h.to) {
         (Node(_), Node(_)) => true,
-        _ => false,
+        (Node(..) | Store | You, Node(..) | Store | You) => false,
     }
 }
 

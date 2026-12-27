@@ -342,7 +342,7 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
     if let Some(call) = reply_to {
         let awaited = match map.get(n.waiting, call) {
             Some(Call(_)) => true,
-            _ => false,
+            None | Some(Call(..) | Timer(..)) => false,
         }
         if !awaited {
             return
@@ -356,7 +356,7 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
                 code,
                 take reason,
             ) => p.on(mut s, mut n, Failed(take note, Refused(code, take reason))),
-            _ => {
+            Init(..) | Undecodable(..) => {
                 log(mut n, "undecodable reply from \(from)")
                 p.on(mut s, mut n, Failed(take note, Refused(CRASH, "undecodable reply")))
             },
@@ -393,7 +393,9 @@ fn accept[S, B, C](p: Program[S, B, C], mut s: S, mut n: Node[B, C], take m: Inc
         Undecodable(
             Unsupported,
         ) => refuse(mut n, request, NOT_SUPPORTED, "unsupported message type"),
-        Undecodable(_) => refuse(mut n, request, MALFORMED_REQUEST, "malformed request"),
+        Undecodable(
+            Field(..) | Invalid(..),
+        ) => refuse(mut n, request, MALFORMED_REQUEST, "malformed request"),
         ErrorBody(
             _,
             take reason,

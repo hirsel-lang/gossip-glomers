@@ -199,7 +199,21 @@ fn on(mut s: State, mut n: Node, take e: maelstrom.node.Event[Body, Note]) {
             s.flushing = false
             flush(mut s, mut n)
         },
-        _ => (),
+        maelstrom.node.Started
+            | maelstrom.node.Asked(
+                _,
+                Topology(..)
+                    | TopologyOk
+                    | Broadcast(..)
+                    | BroadcastOk
+                    | Read
+                    | ReadOk(..)
+                    | Gossip(..)
+                    | GossipOk,
+            )
+            | maelstrom.node.Answered(Sent(..) | Flush, _)
+            | maelstrom.node.Failed(Sent(..) | Flush, _)
+            | maelstrom.node.Woke(Sent(..) | Flush) => (),
     }
 }
 
@@ -264,7 +278,7 @@ fn encode(body: Body, mut b: std.json.Builder) {
     match body {
         Broadcast(value) => std.json.builder_field_i64(mut b, "message", value),
         ReadOk(values) | Gossip(values) => encode_integers(mut b, values),
-        _ => (),
+        Topology(..) | TopologyOk | BroadcastOk | Read | GossipOk => (),
     }
 }
 

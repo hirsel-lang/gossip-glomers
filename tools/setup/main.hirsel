@@ -10,7 +10,7 @@ const LIVE: String =
 fn required(e: Env, name: String) -> Result[String, String] {
     match env.get(e, name) {
         Ok(Some(value)) if !string.is_empty(value) => Ok(string.from(value)),
-        _ => Error("set \(name)"),
+        Ok(None | Some(..)) | Error(..) => Error("set \(name)"),
     }
 }
 

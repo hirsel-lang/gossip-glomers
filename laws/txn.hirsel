@@ -24,7 +24,7 @@ fn judge(ops: List[maelstrom_sim.cluster.Operation]) -> List[String] {
                 mut txns,
                 checks.txn.Txn(ops: client.accesses(body), outcome: Committed),
             ),
-            _ => {
+            None | Some(..) => {
                 list.push(mut problems, "transaction \(i) waited: \(ops[i].body)")
                 list.push(
                     mut txns,
@@ -185,7 +185,17 @@ fn retries_preserve_final_write_order_and_version_steps() -> Result[(), ()] {
                 list.push(mut sent, id)
             },
             Lost(id, Dropped) => list.push(mut dropped, id),
-            _ => (),
+            maelstrom_sim.cluster.Sent(..)
+                | maelstrom_sim.cluster.Arrived(..)
+                | maelstrom_sim.cluster.Lost(
+                    _,
+                    maelstrom_sim.cluster.Partitioned
+                        | maelstrom_sim.cluster.Unlucky
+                        | maelstrom_sim.cluster.Dropped,
+                )
+                | maelstrom_sim.cluster.Woken(..)
+                | maelstrom_sim.cluster.Divided(..)
+                | maelstrom_sim.cluster.Healed => (),
         }
     }
     assert(list.len(sent) == 3 && dropped == [sent[0], sent[1]])

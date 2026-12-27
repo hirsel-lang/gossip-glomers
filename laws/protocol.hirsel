@@ -40,7 +40,11 @@ fn on(mut s: (), mut n: maelstrom.node.Node[Body, Note], take e: maelstrom.node.
             Asked(request, _),
             Refused(code, reason),
         ) => maelstrom.node.refuse(mut n, request, code, reason),
-        _ => (),
+        maelstrom.node.Started
+            | maelstrom.node.Asked(_, Fetch(..) | Fetched(..))
+            | maelstrom.node.Answered(_, Fetch(..) | Fetched(..))
+            | maelstrom.node.Failed(..)
+            | maelstrom.node.Woke(..) => (),
     }
 }
 

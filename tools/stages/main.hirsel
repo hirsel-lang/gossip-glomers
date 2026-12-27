@@ -51,7 +51,7 @@ fn launch(program: String, take args: List[Bytes], dir: String, stdout: Stdio) -
 fn clean(t: Termination) -> bool {
     match t {
         Exited(0) => true,
-        _ => false,
+        Exited(..) | Signalled(..) => false,
     }
 }
 
@@ -397,7 +397,7 @@ pub fn main(
                 all
             }
         },
-        _ => {
+        None | Some(..) => {
             say(out, USAGE)
             false
         },

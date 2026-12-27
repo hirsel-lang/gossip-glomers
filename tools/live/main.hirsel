@@ -214,7 +214,7 @@ fn serve(
                 let _ = stdout.write(out, "the nodes stopped: \(std.task.causes_text(causes))\n")
                 return
             },
-            Ok(_) => return,
+            Ok(Ok(..) | Error(Failed(..) | Cancelled(..))) => return,
             Error(take still) => {
                 running = take still
             },
@@ -229,11 +229,28 @@ fn serve(
         let (socket, peer) = match take accepted {
             Ok(take pair) => take pair,
             Error(TimedOut) => continue,
-            Error(_) => break,
+            // Too many open files for now. The listener is fine, so try again shortly.
+            Error(Exhausted) => {
+                host.sleep_until(c, host.mono_ns(c) + 250000000)
+                continue
+            },
+            Error(
+                Denied
+                    | Refused
+                    | Unreachable
+                    | InUse
+                    | Reset
+                    | Aborted
+                    | Other(..)
+                    | Tls(..)
+                    | BoundNotListening(..)
+                    | Oversize(..)
+                    | NoSpace,
+            ) => break,
         }
         let slot = match std.wsock.acquire(pool) {
             Ok(Some(take slot)) => take slot,
-            _ => {
+            Ok(None | Some(..)) | Error(..) => {
                 let until = At(c, host.mono_ns(c) + 1000000000)
                 let _ = std.wsock.refuse_socket(take socket, 503, until)
                 continue
